@@ -1,0 +1,1028 @@
+import asyncio
+from datetime import datetime, timedelta, timezone
+import re
+import secrets
+from typing import Optional
+import asyncpg
+from app.config import (
+    DATABASE_URL,
+    DEFAULT_HUMAN_AGENT_PHONE,
+    DEFAULT_PHONE_NUMBER_ID,
+    DEFAULT_WHATSAPP_TOKEN,
+)
+from app.security import (
+    decrypt_secret,
+    encrypt_secret,
+    hash_password,
+    safe_hex_color,
+    safe_http_url,
+)
+
+_pool: Optional[asyncpg.Pool] = None
+
+
+def _slugify(name: str) -> str:
+    base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:24] or "tenant"
+    return f"{base}-{secrets.token_hex(3)}"
+
+
+async def init_db() -> None:
+    """Initializes PostgreSQL pool and migrates SaaS V10.0 schema safely."""
+    global _pool
+    for attempt in range(8):
+        try:
+            _pool = await asyncpg.create_pool(DATABASE_URL, min_size=2, max_size=20)
+            async with _pool.acquire() as conn:
+                await conn.execute("SELECT pg_advisory_lock(101010);")
+                try:
+                    await conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS tenants (
+                            tenant_id TEXT PRIMARY KEY,
+                            company_name TEXT NOT NULL,
+                            website TEXT NOT NULL DEFAULT '',
+                            call_slots TEXT NOT NULL DEFAULT '10:30 AM, 4:30 PM, 6:30 PM',
+                            escalation_rules TEXT NOT NULL DEFAULT 'Escalar si el cliente pide hablar con un especialista o expresa molestia.',
+                            human_agent_phone TEXT NOT NULL DEFAULT '',
+                            meta_ad_account_id TEXT NOT NULL DEFAULT '',
+                            meta_audience_id TEXT NOT NULL DEFAULT '',
+                            encrypted_ads_token TEXT NOT NULL DEFAULT '',
+                            shopify_domain TEXT NOT NULL DEFAULT '',
+                            encrypted_shopify_token TEXT NOT NULL DEFAULT '',
+                            encrypted_shopify_secret TEXT NOT NULL DEFAULT '',
+                            smtp_host TEXT NOT NULL DEFAULT '',
+                            smtp_port INTEGER NOT NULL DEFAULT 587,
+                            smtp_user TEXT NOT NULL DEFAULT '',
+                            encrypted_smtp_pass TEXT NOT NULL DEFAULT '',
+                            email_logo_url TEXT NOT NULL DEFAULT '',
+                            email_banner_url TEXT NOT NULL DEFAULT '',
+                            email_brand_color TEXT NOT NULL DEFAULT '#6366f1',
+                            email_cta_text TEXT NOT NULL DEFAULT '',
+                            email_cta_url TEXT NOT NULL DEFAULT '',
+                            email_signature TEXT NOT NULL DEFAULT '',
+                            twilio_account_sid TEXT NOT NULL DEFAULT '',
+                            encrypted_twilio_token TEXT NOT NULL DEFAULT '',
+                            twilio_from_number TEXT NOT NULL DEFAULT '',
+                            webhook_lead_key TEXT NOT NULL DEFAULT '',
+                            plan_tier TEXT NOT NULL DEFAULT 'growth',
+                            stripe_customer_id TEXT NOT NULL DEFAULT '',
+                            stripe_subscription_id TEXT NOT NULL DEFAULT '',
+                            subscription_status TEXT NOT NULL DEFAULT 'trial',
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        );
+
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS meta_ad_account_id TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS meta_audience_id TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS encrypted_ads_token TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS shopify_domain TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS encrypted_shopify_token TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS encrypted_shopify_secret TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS smtp_host TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS smtp_port INTEGER NOT NULL DEFAULT 587;
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS smtp_user TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS encrypted_smtp_pass TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS email_logo_url TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS email_banner_url TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS email_brand_color TEXT NOT NULL DEFAULT '#6366f1';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS email_cta_text TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS email_cta_url TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS email_signature TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS twilio_account_sid TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS encrypted_twilio_token TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS twilio_from_number TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS webhook_lead_key TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS stripe_customer_id TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS stripe_subscription_id TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS subscription_status TEXT NOT NULL DEFAULT 'trial';
+
+                        UPDATE tenants
+                        SET webhook_lead_key = md5(random()::text || clock_timestamp()::text || tenant_id)
+                        WHERE webhook_lead_key = '';
+
+                        CREATE TABLE IF NOT EXISTS users (
+                            id SERIAL PRIMARY KEY,
+                            email TEXT UNIQUE NOT NULL,
+                            password_hash TEXT NOT NULL,
+                            tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+                            role TEXT NOT NULL DEFAULT 'owner',
+                            auth_provider TEXT NOT NULL DEFAULT 'local',
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        );
+                        ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider TEXT NOT NULL DEFAULT 'local';
+
+                        CREATE TABLE IF NOT EXISTS agents (
+                            id SERIAL PRIMARY KEY,
+                            tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+                            agent_name TEXT NOT NULL,
+                            channel TEXT NOT NULL,
+                            channel_account_id TEXT NOT NULL DEFAULT '',
+                            encrypted_token TEXT NOT NULL DEFAULT '',
+                            system_instructions TEXT NOT NULL DEFAULT '',
+                            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        );
+                        CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_channel_acct
+                            ON agents (channel, channel_account_id)
+                            WHERE channel_account_id <> '';
+                        CREATE INDEX IF NOT EXISTS idx_agents_tenant ON agents (tenant_id, id ASC);
+
+                        CREATE TABLE IF NOT EXISTS funnels (
+                            id SERIAL PRIMARY KEY,
+                            tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+                            funnel_name TEXT NOT NULL,
+                            trigger_event TEXT NOT NULL,
+                            step1_wa_prompt TEXT NOT NULL,
+                            step2_delay_mins INTEGER NOT NULL DEFAULT 60,
+                            step2_email_subject TEXT NOT NULL DEFAULT '',
+                            step2_email_prompt TEXT NOT NULL DEFAULT '',
+                            step3_delay_mins INTEGER NOT NULL DEFAULT 1440,
+                            step3_wa_prompt TEXT NOT NULL DEFAULT '',
+                            step3_send_sms BOOLEAN NOT NULL DEFAULT FALSE,
+                            step3_sms_prompt TEXT NOT NULL DEFAULT '',
+                            sync_meta_retargeting BOOLEAN NOT NULL DEFAULT TRUE,
+                            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        );
+                        ALTER TABLE funnels ADD COLUMN IF NOT EXISTS step3_send_sms BOOLEAN NOT NULL DEFAULT FALSE;
+                        ALTER TABLE funnels ADD COLUMN IF NOT EXISTS step3_sms_prompt TEXT NOT NULL DEFAULT '';
+
+                        CREATE TABLE IF NOT EXISTS funnel_runs (
+                            id SERIAL PRIMARY KEY,
+                            tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+                            funnel_id INTEGER NOT NULL REFERENCES funnels(id) ON DELETE CASCADE,
+                            prospect_name TEXT NOT NULL,
+                            prospect_phone TEXT NOT NULL DEFAULT '',
+                            prospect_email TEXT NOT NULL DEFAULT '',
+                            context_data TEXT NOT NULL DEFAULT '',
+                            current_step INTEGER NOT NULL DEFAULT 1,
+                            status TEXT NOT NULL DEFAULT 'active',
+                            next_run_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            last_log TEXT NOT NULL DEFAULT '',
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_funnel_runs_due
+                            ON funnel_runs (status, next_run_at) WHERE status = 'active';
+
+                        CREATE TABLE IF NOT EXISTS knowledge_docs (
+                            id SERIAL PRIMARY KEY,
+                            tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+                            title TEXT NOT NULL,
+                            content TEXT NOT NULL,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        );
+
+                        CREATE TABLE IF NOT EXISTS conversations (
+                            tenant_id TEXT NOT NULL,
+                            channel TEXT NOT NULL DEFAULT 'whatsapp',
+                            user_phone TEXT NOT NULL,
+                            customer_name TEXT NOT NULL,
+                            ai_paused BOOLEAN NOT NULL DEFAULT FALSE,
+                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            PRIMARY KEY (tenant_id, channel, user_phone)
+                        );
+                        ALTER TABLE conversations ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'whatsapp';
+
+                        CREATE TABLE IF NOT EXISTS messages (
+                            id SERIAL PRIMARY KEY,
+                            tenant_id TEXT NOT NULL,
+                            channel TEXT NOT NULL DEFAULT 'whatsapp',
+                            user_phone TEXT NOT NULL,
+                            sender TEXT NOT NULL,
+                            content TEXT NOT NULL,
+                            intent TEXT,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        );
+                        ALTER TABLE messages ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'whatsapp';
+
+                        CREATE TABLE IF NOT EXISTS qualified_leads (
+                            id SERIAL PRIMARY KEY,
+                            tenant_id TEXT NOT NULL,
+                            channel TEXT NOT NULL DEFAULT 'whatsapp',
+                            user_phone TEXT NOT NULL,
+                            client_name TEXT NOT NULL,
+                            service_needed TEXT NOT NULL,
+                            project_goal TEXT NOT NULL,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        );
+                        ALTER TABLE qualified_leads ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'whatsapp';
+
+                        CREATE INDEX IF NOT EXISTS idx_messages_tenant_ch_phone
+                            ON messages (tenant_id, channel, user_phone, id DESC);
+                        CREATE INDEX IF NOT EXISTS idx_messages_tenant_month
+                            ON messages (tenant_id, created_at DESC);
+                        CREATE INDEX IF NOT EXISTS idx_conversations_tenant_updated
+                            ON conversations (tenant_id, updated_at DESC);
+                        CREATE INDEX IF NOT EXISTS idx_leads_tenant_created
+                            ON qualified_leads (tenant_id, id DESC);
+                        """
+                    )
+
+                    exists = await conn.fetchval(
+                        "SELECT 1 FROM tenants WHERE tenant_id = 'algorithm';"
+                    )
+                    if not exists:
+                        lead_key = secrets.token_hex(16)
+                        await conn.execute(
+                            """
+                            INSERT INTO tenants (
+                                tenant_id, company_name, website, call_slots,
+                                escalation_rules, human_agent_phone, webhook_lead_key,
+                                email_cta_text, email_cta_url, email_signature
+                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10);
+                            """,
+                            "algorithm",
+                            "Algorithm Soluciones",
+                            "https://algorithmsoluciones.com",
+                            "10:30 AM CET, 4:30 PM CET, 6:30 PM CET",
+                            "Escalar a humano si pide cotización empresarial compleja a medida, pide hablar con un especialista o expresa molestia.",
+                            DEFAULT_HUMAN_AGENT_PHONE,
+                            lead_key,
+                            "Agendar reunión de 15 min",
+                            "https://algorithmsoluciones.com",
+                            "Un saludo,\nEquipo Comercial — Algorithm Soluciones",
+                        )
+                        enc_wa = encrypt_secret(DEFAULT_WHATSAPP_TOKEN)
+                        await conn.execute(
+                            """
+                            INSERT INTO agents (tenant_id, agent_name, channel, channel_account_id, encrypted_token, system_instructions)
+                            VALUES
+                            ('algorithm', 'Closer Comercial WhatsApp', 'whatsapp', $1, $2,
+                             'Eres el especialista comercial de Algorithm en WhatsApp. Califica qué servicio digital necesita el prospecto, guarda el lead en CRM e invítalo a una llamada de 15 minutos.'),
+                            ('algorithm', 'Agente Email & Propuestas', 'email_agent', '', '',
+                             'Redacta correos comerciales claros, persuasivos y ejecutivos con llamada a la acción para agendar una reunión estratégica con Algorithm.'),
+                            ('algorithm', 'Copiloto Analista Meta Ads', 'meta_ads_copilot', '', '',
+                             'Audita gasto, CTR y costo por lead (CPL) en Meta Ads y entrega recomendaciones accionables.');
+                            """,
+                            DEFAULT_PHONE_NUMBER_ID,
+                            enc_wa,
+                        )
+                        await conn.execute(
+                            """
+                            INSERT INTO funnels (
+                                tenant_id, funnel_name, trigger_event, step1_wa_prompt,
+                                step2_delay_mins, step2_email_subject, step2_email_prompt,
+                                step3_delay_mins, step3_wa_prompt, step3_send_sms, step3_sms_prompt,
+                                sync_meta_retargeting
+                            ) VALUES (
+                                'algorithm',
+                                'Embudo Meta Lead Ads -> WhatsApp + Email + SMS + Retargeting',
+                                'meta_lead_ad',
+                                'Saluda por su nombre al prospecto que acaba de dejar sus datos en nuestro anuncio, menciona su interés y pregúntale cuál es su objetivo principal este mes.',
+                                60,
+                                'Propuesta rápida y siguientes pasos — Algorithm Soluciones',
+                                'Redacta un correo breve agradeciendo su interés en nuestros servicios digitales, explica cómo escalamos ventas con web + pauta + IA e invítalo a responder.',
+                                1440,
+                                'Haz un seguimiento amable de 2 líneas por WhatsApp preguntando si pudo revisar el correo que le enviamos ayer y ofreciendo dos horarios de llamada.',
+                                FALSE,
+                                'Hola, te escribimos de Algorithm Soluciones. Te enviamos una propuesta breve a tu correo y WhatsApp, avísanos si deseas ver horarios.',
+                                TRUE
+                            );
+                            """
+                        )
+                        await conn.execute(
+                            """
+                            INSERT INTO knowledge_docs (tenant_id, title, content) VALUES
+                            ('algorithm', 'Desarrollo Web y E-commerce', 'Sitios web corporativos, landing pages de alta conversión y tiendas online en Shopify o a medida con SEO técnico y GA4/GTM. Entrega: 1 a 3 semanas.'),
+                            ('algorithm', 'Campañas Meta Ads, Google Ads y TikTok Ads', 'Gestión de tráfico pago enfocada en leads calificados por WhatsApp y retorno de inversión. Implementación: 3 a 5 días hábiles.'),
+                            ('algorithm', 'Agentes de IA y Embudos Automatizados', 'Asistentes autónomos omnicanal (WhatsApp, Email, SMS, Instagram, Web) conectados a CRM y Shopify.');
+                            """
+                        )
+                finally:
+                    await conn.execute("SELECT pg_advisory_unlock(101010);")
+            print("[POSTGRESQL]: SaaS V10.0 schema verified (Stripe + Branded Email + SMS + Google Ads).")
+            return
+        except Exception as exc:
+            print(f"[POSTGRESQL RETRY {attempt + 1}/8]: {exc}")
+            await asyncio.sleep(1.5)
+    raise RuntimeError("Could not connect to PostgreSQL database.")
+
+
+async def close_db() -> None:
+    if _pool:
+        await _pool.close()
+
+
+async def register_tenant_and_owner(
+    company_name: str,
+    email: str,
+    password: str,
+    website: str = "",
+    auth_provider: str = "local",
+    plan_tier: str = "growth",
+) -> tuple[str, int]:
+    clean_email = email.strip().lower()
+    tenant_id = _slugify(company_name)
+    pwd_hash = hash_password(password)
+    lead_key = secrets.token_hex(16)
+    safe_plan = plan_tier if plan_tier in {"starter", "growth", "agency"} else "growth"
+    async with _pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                """
+                INSERT INTO tenants (tenant_id, company_name, website, webhook_lead_key, plan_tier, email_signature)
+                VALUES ($1, $2, $3, $4, $5, $6);
+                """,
+                tenant_id,
+                company_name.strip()[:80],
+                safe_http_url(website) or website.strip()[:120],
+                lead_key,
+                safe_plan,
+                f"Atentamente,\nEquipo {company_name.strip()[:60]}",
+            )
+            user_id = await conn.fetchval(
+                """
+                INSERT INTO users (email, password_hash, tenant_id, role, auth_provider)
+                VALUES ($1, $2, $3, 'owner', $4) RETURNING id;
+                """,
+                clean_email,
+                pwd_hash,
+                tenant_id,
+                auth_provider,
+            )
+            await conn.execute(
+                """
+                INSERT INTO agents (tenant_id, agent_name, channel, system_instructions)
+                VALUES
+                ($1, 'Asistente Comercial WhatsApp', 'whatsapp', 'Atiende prospectos con amabilidad, resuelve dudas usando la base de conocimiento y guarda leads en el CRM.'),
+                ($1, 'Agente Seguimiento Email', 'email_agent', 'Envía correos personalizados de seguimiento y cierre comercial.');
+                """,
+                tenant_id,
+            )
+            await conn.execute(
+                """
+                INSERT INTO funnels (
+                    tenant_id, funnel_name, trigger_event, step1_wa_prompt,
+                    step2_delay_mins, step2_email_subject, step2_email_prompt,
+                    step3_delay_mins, step3_wa_prompt, step3_send_sms, step3_sms_prompt,
+                    sync_meta_retargeting
+                ) VALUES (
+                    $1,
+                    'Embudo Captación Ads + Shopify',
+                    'meta_lead_ad',
+                    'Saluda al nuevo prospecto por WhatsApp, confirma que recibimos su solicitud y hazle una pregunta clave para calificar su necesidad.',
+                    60,
+                    'Información solicitada — Seguimiento',
+                    'Envía un correo cordial resumiendo nuestras soluciones y proponiendo agendar una breve llamada.',
+                    1440,
+                    'Envía un recordatorio breve por WhatsApp retomando la conversación de ayer.',
+                    FALSE,
+                    'Hola, te enviamos por WhatsApp y correo la información que solicitaste. ¿Deseas que reservemos un espacio?',
+                    TRUE
+                );
+                """,
+                tenant_id,
+            )
+    return tenant_id, int(user_id)
+
+
+async def get_user_by_email(email: str) -> Optional[dict]:
+    async with _pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT id, email, password_hash, tenant_id, role, auth_provider FROM users WHERE email = $1;",
+            email.strip().lower(),
+        )
+        return dict(row) if row else None
+
+
+async def get_user_by_id(user_id: int) -> Optional[dict]:
+    async with _pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT id, email, password_hash, tenant_id, role FROM users WHERE id = $1;",
+            user_id,
+        )
+        return dict(row) if row else None
+
+
+async def update_user_password(user_id: int, new_password: str) -> None:
+    pwd_hash = hash_password(new_password)
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET password_hash = $2 WHERE id = $1;", user_id, pwd_hash
+        )
+
+
+async def get_tenant_by_id(tenant_id: str) -> Optional[dict]:
+    async with _pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM tenants WHERE tenant_id = $1;", tenant_id)
+        if not row:
+            return None
+        data = dict(row)
+        data["ads_access_token"] = decrypt_secret(data.get("encrypted_ads_token", ""))
+        data["shopify_access_token"] = decrypt_secret(data.get("encrypted_shopify_token", ""))
+        data["shopify_webhook_secret"] = decrypt_secret(data.get("encrypted_shopify_secret", ""))
+        data["smtp_password"] = decrypt_secret(data.get("encrypted_smtp_pass", ""))
+        data["twilio_auth_token"] = decrypt_secret(data.get("encrypted_twilio_token", ""))
+        return data
+
+
+async def update_tenant_subscription(
+    tenant_id: str,
+    plan_tier: str,
+    stripe_customer_id: str,
+    stripe_subscription_id: str,
+    subscription_status: str,
+) -> None:
+    safe_plan = plan_tier if plan_tier in {"starter", "growth", "agency"} else "growth"
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            """
+            UPDATE tenants SET
+                plan_tier = $2,
+                stripe_customer_id = COALESCE(NULLIF($3, ''), stripe_customer_id),
+                stripe_subscription_id = COALESCE(NULLIF($4, ''), stripe_subscription_id),
+                subscription_status = $5
+            WHERE tenant_id = $1;
+            """,
+            tenant_id,
+            safe_plan,
+            stripe_customer_id,
+            stripe_subscription_id,
+            subscription_status[:30],
+        )
+
+
+async def update_subscription_status_by_sub_id(
+    stripe_subscription_id: str, status: str
+) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE tenants SET subscription_status = $2 WHERE stripe_subscription_id = $1;",
+            stripe_subscription_id,
+            status[:30],
+        )
+
+
+async def get_monthly_usage_count(tenant_id: str) -> int:
+    async with _pool.acquire() as conn:
+        val = await conn.fetchval(
+            """
+            SELECT COUNT(*) FROM messages
+            WHERE tenant_id = $1
+              AND (sender LIKE '🤖%' OR sender LIKE '🚀%')
+              AND date_trunc('month', created_at) = date_trunc('month', NOW());
+            """,
+            tenant_id,
+        )
+        return int(val or 0)
+
+
+async def update_tenant_email_branding(
+    tenant_id: str,
+    logo_url: str,
+    banner_url: str,
+    brand_color: str,
+    cta_text: str,
+    cta_url: str,
+    signature: str,
+) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            """
+            UPDATE tenants SET
+                email_logo_url = $2,
+                email_banner_url = $3,
+                email_brand_color = $4,
+                email_cta_text = $5,
+                email_cta_url = $6,
+                email_signature = $7
+            WHERE tenant_id = $1;
+            """,
+            tenant_id,
+            safe_http_url(logo_url),
+            safe_http_url(banner_url),
+            safe_hex_color(brand_color),
+            cta_text.strip()[:60],
+            safe_http_url(cta_url),
+            signature.strip()[:600],
+        )
+
+
+async def regenerate_webhook_lead_key(tenant_id: str) -> str:
+    new_key = secrets.token_hex(16)
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE tenants SET webhook_lead_key = $2 WHERE tenant_id = $1;",
+            tenant_id,
+            new_key,
+        )
+    return new_key
+
+
+async def update_tenant_settings(
+    tenant_id: str,
+    company_name: str,
+    website: str,
+    call_slots: str,
+    escalation_rules: str,
+    human_agent_phone: str,
+    meta_ad_account_id: str,
+    meta_audience_id: str,
+    new_ads_token: str,
+    shopify_domain: str,
+    new_shopify_token: str,
+    new_shopify_secret: str,
+    smtp_host: str,
+    smtp_port: int,
+    smtp_user: str,
+    new_smtp_pass: str,
+    twilio_account_sid: str = "",
+    new_twilio_token: str = "",
+    twilio_from_number: str = "",
+) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            """
+            UPDATE tenants SET
+                company_name = $2, website = $3, call_slots = $4, escalation_rules = $5,
+                human_agent_phone = $6, meta_ad_account_id = $7, meta_audience_id = $8,
+                shopify_domain = $9, smtp_host = $10, smtp_port = $11, smtp_user = $12,
+                twilio_account_sid = $13, twilio_from_number = $14
+            WHERE tenant_id = $1;
+            """,
+            tenant_id,
+            company_name.strip()[:80],
+            safe_http_url(website) or website.strip()[:120],
+            call_slots.strip()[:250],
+            escalation_rules.strip()[:500],
+            human_agent_phone.strip()[:25],
+            meta_ad_account_id.strip()[:40],
+            meta_audience_id.strip()[:40],
+            shopify_domain.strip().lower().replace("https://", "").rstrip("/")[:120],
+            smtp_host.strip()[:120],
+            smtp_port,
+            smtp_user.strip()[:120],
+            twilio_account_sid.strip()[:64],
+            twilio_from_number.strip()[:25],
+        )
+        if new_ads_token.strip():
+            await conn.execute(
+                "UPDATE tenants SET encrypted_ads_token = $2 WHERE tenant_id = $1;",
+                tenant_id,
+                encrypt_secret(new_ads_token.strip()),
+            )
+        if new_shopify_token.strip():
+            await conn.execute(
+                "UPDATE tenants SET encrypted_shopify_token = $2 WHERE tenant_id = $1;",
+                tenant_id,
+                encrypt_secret(new_shopify_token.strip()),
+            )
+        if new_shopify_secret.strip():
+            await conn.execute(
+                "UPDATE tenants SET encrypted_shopify_secret = $2 WHERE tenant_id = $1;",
+                tenant_id,
+                encrypt_secret(new_shopify_secret.strip()),
+            )
+        if new_smtp_pass.strip():
+            await conn.execute(
+                "UPDATE tenants SET encrypted_smtp_pass = $2 WHERE tenant_id = $1;",
+                tenant_id,
+                encrypt_secret(new_smtp_pass.strip()),
+            )
+        if new_twilio_token.strip():
+            await conn.execute(
+                "UPDATE tenants SET encrypted_twilio_token = $2 WHERE tenant_id = $1;",
+                tenant_id,
+                encrypt_secret(new_twilio_token.strip()),
+            )
+
+
+async def list_tenant_agents(tenant_id: str) -> list[dict]:
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT * FROM agents WHERE tenant_id = $1 ORDER BY id ASC;", tenant_id
+        )
+        result = []
+        for r in rows:
+            d = dict(r)
+            d["access_token"] = decrypt_secret(d.get("encrypted_token", ""))
+            result.append(d)
+        return result
+
+
+async def get_agent_by_id(tenant_id: str, agent_id: int) -> Optional[dict]:
+    async with _pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT * FROM agents WHERE tenant_id = $1 AND id = $2;", tenant_id, agent_id
+        )
+        if not row:
+            return None
+        d = dict(row)
+        d["access_token"] = decrypt_secret(d.get("encrypted_token", ""))
+        return d
+
+
+async def resolve_agent_for_webhook(channel: str, channel_account_id: Optional[str]) -> Optional[dict]:
+    async with _pool.acquire() as conn:
+        row = None
+        if channel_account_id:
+            row = await conn.fetchrow(
+                """
+                SELECT * FROM agents
+                WHERE channel = $1 AND channel_account_id = $2 AND is_active = TRUE
+                LIMIT 1;
+                """,
+                channel,
+                channel_account_id,
+            )
+        if not row:
+            row = await conn.fetchrow(
+                """
+                SELECT * FROM agents
+                WHERE tenant_id = 'algorithm' AND channel = $1 AND is_active = TRUE
+                ORDER BY id ASC LIMIT 1;
+                """,
+                channel,
+            )
+        if not row:
+            return None
+        d = dict(row)
+        d["access_token"] = decrypt_secret(d.get("encrypted_token", ""))
+        return d
+
+
+async def get_default_web_agent(tenant_id: str) -> Optional[dict]:
+    async with _pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT * FROM agents
+            WHERE tenant_id = $1 AND is_active = TRUE
+            ORDER BY CASE WHEN channel = 'web_widget' THEN 0 ELSE 1 END, id ASC
+            LIMIT 1;
+            """,
+            tenant_id,
+        )
+        if not row:
+            return None
+        d = dict(row)
+        d["access_token"] = decrypt_secret(d.get("encrypted_token", ""))
+        return d
+
+
+async def create_agent(
+    tenant_id: str,
+    agent_name: str,
+    channel: str,
+    channel_account_id: str,
+    access_token: str,
+    system_instructions: str,
+) -> None:
+    enc_tok = encrypt_secret(access_token)
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO agents (
+                tenant_id, agent_name, channel, channel_account_id, encrypted_token, system_instructions
+            ) VALUES ($1, $2, $3, $4, $5, $6);
+            """,
+            tenant_id,
+            agent_name.strip()[:80],
+            channel.strip()[:30],
+            channel_account_id.strip()[:60],
+            enc_tok,
+            system_instructions.strip()[:2000],
+        )
+
+
+async def toggle_agent_status(tenant_id: str, agent_id: int) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE agents SET is_active = NOT is_active WHERE tenant_id = $1 AND id = $2;",
+            tenant_id,
+            agent_id,
+        )
+
+
+async def delete_agent(tenant_id: str, agent_id: int) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM agents WHERE tenant_id = $1 AND id = $2;", tenant_id, agent_id
+        )
+
+
+# --- Funnels CRUD & Execution ---
+async def list_funnels(tenant_id: str) -> list[dict]:
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT * FROM funnels WHERE tenant_id = $1 ORDER BY id DESC;", tenant_id
+        )
+        return [dict(r) for r in rows]
+
+
+async def create_funnel(
+    tenant_id: str,
+    funnel_name: str,
+    trigger_event: str,
+    step1_wa_prompt: str,
+    step2_delay_mins: int,
+    step2_email_subject: str,
+    step2_email_prompt: str,
+    step3_delay_mins: int,
+    step3_wa_prompt: str,
+    step3_send_sms: bool,
+    step3_sms_prompt: str,
+    sync_meta_retargeting: bool,
+) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO funnels (
+                tenant_id, funnel_name, trigger_event, step1_wa_prompt,
+                step2_delay_mins, step2_email_subject, step2_email_prompt,
+                step3_delay_mins, step3_wa_prompt, step3_send_sms, step3_sms_prompt,
+                sync_meta_retargeting
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12);
+            """,
+            tenant_id,
+            funnel_name.strip()[:100],
+            trigger_event.strip()[:40],
+            step1_wa_prompt.strip()[:1500],
+            max(1, step2_delay_mins),
+            step2_email_subject.strip()[:150],
+            step2_email_prompt.strip()[:1500],
+            max(1, step3_delay_mins),
+            step3_wa_prompt.strip()[:1500],
+            step3_send_sms,
+            step3_sms_prompt.strip()[:300],
+            sync_meta_retargeting,
+        )
+
+
+async def toggle_funnel(tenant_id: str, funnel_id: int) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE funnels SET is_active = NOT is_active WHERE tenant_id = $1 AND id = $2;",
+            tenant_id,
+            funnel_id,
+        )
+
+
+async def enqueue_funnel_runs_for_trigger(
+    tenant_id: str,
+    trigger_event: str,
+    prospect_name: str,
+    prospect_phone: str,
+    prospect_email: str,
+    context_data: str,
+) -> list[int]:
+    run_ids = []
+    async with _pool.acquire() as conn:
+        funnels = await conn.fetch(
+            """
+            SELECT id FROM funnels
+            WHERE tenant_id = $1 AND trigger_event = $2 AND is_active = TRUE;
+            """,
+            tenant_id,
+            trigger_event,
+        )
+        for f in funnels:
+            rid = await conn.fetchval(
+                """
+                INSERT INTO funnel_runs (
+                    tenant_id, funnel_id, prospect_name, prospect_phone, prospect_email,
+                    context_data, current_step, status, next_run_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, 1, 'active', NOW())
+                RETURNING id;
+                """,
+                tenant_id,
+                f["id"],
+                prospect_name[:80],
+                prospect_phone[:30],
+                prospect_email[:120],
+                context_data[:1000],
+            )
+            run_ids.append(int(rid))
+    return run_ids
+
+
+async def fetch_due_funnel_runs(limit: int = 10) -> list[dict]:
+    if not _pool:
+        return []
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT r.*, f.funnel_name, f.step1_wa_prompt, f.step2_delay_mins,
+                   f.step2_email_subject, f.step2_email_prompt,
+                   f.step3_delay_mins, f.step3_wa_prompt,
+                   f.step3_send_sms, f.step3_sms_prompt, f.sync_meta_retargeting
+            FROM funnel_runs r
+            JOIN funnels f ON f.id = r.funnel_id
+            WHERE r.status = 'active' AND r.next_run_at <= NOW()
+            ORDER BY r.next_run_at ASC LIMIT $1;
+            """,
+            limit,
+        )
+        return [dict(r) for r in rows]
+
+
+async def advance_funnel_run(
+    run_id: int, next_step: int, delay_mins: int, log_msg: str, completed: bool = False
+) -> None:
+    next_time = datetime.now(timezone.utc) + timedelta(minutes=delay_mins)
+    status = "completed" if completed else "active"
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            """
+            UPDATE funnel_runs
+            SET current_step = $2, status = $3, next_run_at = $4, last_log = $5
+            WHERE id = $1;
+            """,
+            run_id,
+            next_step,
+            status,
+            next_time,
+            log_msg[:500],
+        )
+
+
+async def list_recent_funnel_runs(tenant_id: str) -> list[dict]:
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT r.*, f.funnel_name, to_char(r.created_at, 'YYYY-MM-DD HH24:MI') AS started_at
+            FROM funnel_runs r
+            JOIN funnels f ON f.id = r.funnel_id
+            WHERE r.tenant_id = $1
+            ORDER BY r.id DESC LIMIT 20;
+            """,
+            tenant_id,
+        )
+        return [dict(r) for r in rows]
+
+
+# --- Knowledge, Messages & Leads ---
+async def add_knowledge_doc(tenant_id: str, title: str, content: str) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO knowledge_docs (tenant_id, title, content) VALUES ($1, $2, $3);",
+            tenant_id,
+            title.strip()[:120],
+            content.strip()[:4000],
+        )
+
+
+async def delete_knowledge_doc(tenant_id: str, doc_id: int) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM knowledge_docs WHERE tenant_id = $1 AND id = $2;",
+            tenant_id,
+            doc_id,
+        )
+
+
+async def get_knowledge_docs(tenant_id: str) -> list[dict]:
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, title, content FROM knowledge_docs WHERE tenant_id = $1 ORDER BY id DESC LIMIT 30;",
+            tenant_id,
+        )
+        return [dict(r) for r in rows]
+
+
+async def save_message(
+    tenant_id: str,
+    channel: str,
+    user_phone: str,
+    customer_name: str,
+    sender: str,
+    content: str,
+    intent: Optional[str] = None,
+) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO conversations (tenant_id, channel, user_phone, customer_name, updated_at)
+            VALUES ($1, $2, $3, $4, NOW())
+            ON CONFLICT (tenant_id, channel, user_phone)
+            DO UPDATE SET customer_name = EXCLUDED.customer_name, updated_at = NOW();
+            """,
+            tenant_id,
+            channel,
+            user_phone,
+            customer_name,
+        )
+        await conn.execute(
+            """
+            INSERT INTO messages (tenant_id, channel, user_phone, sender, content, intent)
+            VALUES ($1, $2, $3, $4, $5, $6);
+            """,
+            tenant_id,
+            channel,
+            user_phone,
+            sender,
+            content,
+            intent,
+        )
+
+
+async def get_recent_context(tenant_id: str, channel: str, user_phone: str, limit: int = 8) -> str:
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT sender, content FROM messages
+            WHERE tenant_id = $1 AND channel = $2 AND user_phone = $3
+            ORDER BY id DESC LIMIT $4;
+            """,
+            tenant_id,
+            channel,
+            user_phone,
+            limit,
+        )
+    return "\n".join(f"{r['sender']}: {r['content']}" for r in reversed(rows))
+
+
+async def set_db_conversation_paused(
+    tenant_id: str, channel: str, user_phone: str, paused: bool
+) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO conversations (tenant_id, channel, user_phone, customer_name, ai_paused, updated_at)
+            VALUES ($1, $2, $3, 'Usuario', $4, NOW())
+            ON CONFLICT (tenant_id, channel, user_phone)
+            DO UPDATE SET ai_paused = EXCLUDED.ai_paused, updated_at = NOW();
+            """,
+            tenant_id,
+            channel,
+            user_phone,
+            paused,
+        )
+
+
+async def is_db_conversation_paused(tenant_id: str, channel: str, user_phone: str) -> bool:
+    async with _pool.acquire() as conn:
+        val = await conn.fetchval(
+            """
+            SELECT ai_paused FROM conversations
+            WHERE tenant_id = $1 AND channel = $2 AND user_phone = $3;
+            """,
+            tenant_id,
+            channel,
+            user_phone,
+        )
+        return bool(val)
+
+
+async def save_lead(
+    tenant_id: str,
+    channel: str,
+    user_phone: str,
+    client_name: str,
+    service_needed: str,
+    project_goal: str,
+) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO qualified_leads (tenant_id, channel, user_phone, client_name, service_needed, project_goal)
+            VALUES ($1, $2, $3, $4, $5, $6);
+            """,
+            tenant_id,
+            channel,
+            user_phone,
+            client_name,
+            service_needed,
+            project_goal,
+        )
+
+
+async def fetch_dashboard_data(tenant_id: str) -> tuple[list[dict], list[dict]]:
+    async with _pool.acquire() as conn:
+        conv_rows = await conn.fetch(
+            """
+            SELECT channel, user_phone, customer_name, ai_paused
+            FROM conversations WHERE tenant_id = $1
+            ORDER BY updated_at DESC LIMIT 30;
+            """,
+            tenant_id,
+        )
+        conversations = []
+        for c in conv_rows:
+            msg_rows = await conn.fetch(
+                """
+                SELECT sender, content, to_char(created_at, 'HH24:MI') AS time
+                FROM messages WHERE tenant_id = $1 AND channel = $2 AND user_phone = $3
+                ORDER BY id ASC LIMIT 40;
+                """,
+                tenant_id,
+                c["channel"],
+                c["user_phone"],
+            )
+            conversations.append(
+                {
+                    "channel": c["channel"],
+                    "user_phone": c["user_phone"],
+                    "customer_name": c["customer_name"],
+                    "ai_paused": c["ai_paused"],
+                    "messages": [dict(m) for m in msg_rows],
+                }
+            )
+        lead_rows = await conn.fetch(
+            """
+            SELECT channel, user_phone, client_name, service_needed, project_goal,
+                   to_char(created_at, 'YYYY-MM-DD HH24:MI') AS created_at
+            FROM qualified_leads WHERE tenant_id = $1
+            ORDER BY id DESC LIMIT 15;
+            """,
+            tenant_id,
+        )
+        return conversations, [dict(l) for l in lead_rows]

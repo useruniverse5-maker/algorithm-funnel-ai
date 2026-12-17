@@ -1,0 +1,332 @@
+import asyncio
+from typing import Optional
+import httpx
+from app.ads_analyst import sync_lead_to_meta_custom_audience
+from app.agent import AgentDependencies, backup_agent, support_agent
+from app.billing import PLAN_LIMITS
+from app.channels import fetch_meta_lead_details, send_channel_reply
+from app.config import DEFAULT_PHONE_NUMBER_ID, DEFAULT_WHATSAPP_TOKEN
+from app.database import (
+    advance_funnel_run,
+    enqueue_funnel_runs_for_trigger,
+    get_agent_by_id,
+    get_default_web_agent,
+    get_monthly_usage_count,
+    get_recent_context,
+    get_tenant_by_id,
+    is_db_conversation_paused,
+    list_tenant_agents,
+    resolve_agent_for_webhook,
+    save_lead,
+    save_message,
+    set_db_conversation_paused,
+)
+from app.email_service import send_commercial_email
+from app.redis_client import is_rate_limited, is_redis_ai_paused, set_redis_ai_paused
+from app.schemas import SupportDecision
+from app.sms_service import send_sms_message
+
+_http_client: Optional[httpx.AsyncClient] = None
+
+
+async def init_http_client() -> None:
+    global _http_client
+    _http_client = httpx.AsyncClient(timeout=10.0)
+
+
+async def close_http_client() -> None:
+    if _http_client:
+        await _http_client.aclose()
+
+
+async def is_ai_paused(tenant_id: str, channel: str, user_id: str) -> bool:
+    cached = await is_redis_ai_paused(tenant_id, channel, user_id)
+    if cached is not None:
+        return cached
+    return await is_db_conversation_paused(tenant_id, channel, user_id)
+
+
+async def set_ai_paused(tenant_id: str, channel: str, user_id: str, paused: bool) -> None:
+    await set_redis_ai_paused(tenant_id, channel, user_id, paused)
+    await set_db_conversation_paused(tenant_id, channel, user_id, paused)
+
+
+async def send_outbound_message(
+    tenant_id: str, channel: str, recipient_id: str, text: str
+) -> None:
+    agents = await list_tenant_agents(tenant_id)
+    agent_cfg = next((a for a in agents if a["channel"] == channel and a["is_active"]), None)
+    acct_id = agent_cfg.get("channel_account_id") if agent_cfg else None
+    token = agent_cfg.get("access_token") if agent_cfg else ""
+
+    if channel == "whatsapp":
+        acct_id = acct_id or DEFAULT_PHONE_NUMBER_ID
+        token = token or DEFAULT_WHATSAPP_TOKEN
+
+    await send_channel_reply(channel, recipient_id, text, acct_id, token, _http_client)
+
+
+async def _is_tenant_allowed_to_run_ai(tenant_cfg: dict) -> tuple[bool, str]:
+    status = (tenant_cfg.get("subscription_status") or "trial").lower()
+    if status in {"canceled", "past_due", "unpaid"}:
+        return False, "Suscripción pausada por facturación. Actualiza tu plan en /settings."
+    plan = tenant_cfg.get("plan_tier", "growth")
+    limit = PLAN_LIMITS.get(plan, PLAN_LIMITS["growth"])["monthly_convs"]
+    used = await get_monthly_usage_count(tenant_cfg["tenant_id"])
+    if used >= limit:
+        return False, f"Cuota mensual alcanzada ({used}/{limit} respuestas IA). Mejora tu plan en /settings."
+    return True, ""
+
+
+async def process_incoming_message(
+    user_phone: str,
+    customer_name: str,
+    text: str,
+    channel: str = "whatsapp",
+    channel_account_id: Optional[str] = None,
+    tenant_id_override: Optional[str] = None,
+    agent_id_override: Optional[int] = None,
+) -> SupportDecision:
+    if tenant_id_override and agent_id_override:
+        agent_cfg = await get_agent_by_id(tenant_id_override, agent_id_override)
+    elif tenant_id_override and channel == "web_widget":
+        agent_cfg = await get_default_web_agent(tenant_id_override)
+    else:
+        agent_cfg = await resolve_agent_for_webhook(channel, channel_account_id)
+
+    if not agent_cfg:
+        return SupportDecision(
+            reply_text="No active agent configured for this channel.",
+            intent="human_handoff",
+            escalate_to_human=True,
+            confidence_score=0.0,
+        )
+
+    tenant_id = agent_cfg["tenant_id"]
+    active_channel = agent_cfg["channel"]
+    tenant_cfg = await get_tenant_by_id(tenant_id)
+    if not tenant_cfg:
+        return SupportDecision(
+            reply_text="Tenant not found.",
+            intent="human_handoff",
+            escalate_to_human=True,
+            confidence_score=0.0,
+        )
+
+    if await is_rate_limited(tenant_id, f"{active_channel}:{user_phone}"):
+        return SupportDecision(
+            reply_text="Rate limit exceeded.",
+            intent="human_handoff",
+            escalate_to_human=False,
+            confidence_score=1.0,
+        )
+
+    recent_history = await get_recent_context(tenant_id, active_channel, user_phone, limit=8)
+    await save_message(
+        tenant_id, active_channel, user_phone, customer_name, f"👤 {customer_name}", text
+    )
+
+    if await is_ai_paused(tenant_id, active_channel, user_phone):
+        return SupportDecision(
+            reply_text="[AI Paused - Waiting for human agent]",
+            intent="human_handoff",
+            escalate_to_human=True,
+            confidence_score=1.0,
+        )
+
+    allowed, reason = await _is_tenant_allowed_to_run_ai(tenant_cfg)
+    if not allowed:
+        await save_message(tenant_id, active_channel, user_phone, customer_name, "⚙️ Sistema", reason, "system")
+        return SupportDecision(
+            reply_text="Un especialista de nuestro equipo te responderá en breve.",
+            intent="human_handoff",
+            escalate_to_human=True,
+            confidence_score=0.0,
+        )
+
+    deps = AgentDependencies(
+        tenant_config=tenant_cfg,
+        agent_config=agent_cfg,
+        channel=active_channel,
+        user_id=user_phone,
+        customer_name=customer_name,
+        recent_history=recent_history,
+    )
+    try:
+        result = await asyncio.wait_for(support_agent.run(text, deps=deps), timeout=15.0)
+        decision: SupportDecision = result.output
+    except Exception as primary_err:
+        print(f"[PRIMARY GEMINI ERROR]: {type(primary_err).__name__}: {primary_err}")
+        try:
+            result = await asyncio.wait_for(backup_agent.run(text, deps=deps), timeout=15.0)
+            decision = result.output
+        except Exception as backup_err:
+            print(f"[BACKUP GEMINI ERROR]: {type(backup_err).__name__}: {backup_err}")
+            decision = SupportDecision(
+                reply_text="Un momento por favor, te comunico ahora mismo con un especialista de nuestro equipo.",
+                intent="human_handoff",
+                escalate_to_human=True,
+                confidence_score=0.0,
+            )
+
+    agent_label = agent_cfg.get("agent_name", "AI Agent")
+    await save_message(
+        tenant_id,
+        active_channel,
+        user_phone,
+        customer_name,
+        f"🤖 {agent_label} ({decision.intent})",
+        decision.reply_text,
+        decision.intent,
+    )
+    await send_outbound_message(tenant_id, active_channel, user_phone, decision.reply_text)
+
+    if decision.escalate_to_human:
+        await set_ai_paused(tenant_id, active_channel, user_phone, True)
+        human_phone = tenant_cfg.get("human_agent_phone") or ""
+        if human_phone:
+            alert = (
+                f"🚨 ESCALADO ({active_channel.upper()}) EN {tenant_cfg['company_name'].upper()}\n"
+                f"Usuario: {customer_name} ({user_phone})\n"
+                f"Mensaje: {text}\n"
+                f"Responde desde tu panel SaaS /inbox"
+            )
+            await send_outbound_message(tenant_id, "whatsapp", human_phone, alert)
+
+    return decision
+
+
+async def process_meta_lead_ad_event(leadgen_id: str, page_id: str) -> None:
+    agent_cfg = await resolve_agent_for_webhook("messenger", page_id)
+    if not agent_cfg:
+        return
+    tenant_id = agent_cfg["tenant_id"]
+    token = agent_cfg.get("access_token") or DEFAULT_WHATSAPP_TOKEN
+    details = await fetch_meta_lead_details(leadgen_id, token, _http_client)
+
+    name = details["full_name"]
+    phone = details["phone_number"]
+    email = details["email"]
+    summary = details["raw_summary"]
+
+    await save_lead(tenant_id, "meta_lead_ads", phone or email or leadgen_id, name, "Meta Lead Ad", summary)
+    await enqueue_funnel_runs_for_trigger(
+        tenant_id, "meta_lead_ad", name, phone, email, summary
+    )
+
+
+async def execute_funnel_step(run: dict) -> None:
+    """Executes the current step of an automated omnichannel sales funnel (WA -> Branded Email -> WA/SMS/Retargeting)."""
+    run_id = run["id"]
+    tenant_id = run["tenant_id"]
+    step = int(run["current_step"])
+    name = run["prospect_name"]
+    phone = run["prospect_phone"]
+    email = run["prospect_email"]
+    ctx_data = run["context_data"]
+
+    tenant_cfg = await get_tenant_by_id(tenant_id)
+    if not tenant_cfg:
+        await advance_funnel_run(run_id, step, 0, "Tenant no encontrado", completed=True)
+        return
+
+    allowed, reason = await _is_tenant_allowed_to_run_ai(tenant_cfg)
+    if not allowed:
+        await advance_funnel_run(run_id, step, 0, f"Detenido: {reason}", completed=True)
+        return
+
+    agents = await list_tenant_agents(tenant_id)
+    wa_agent = next((a for a in agents if a["channel"] == "whatsapp" and a["is_active"]), None) or (
+        agents[0] if agents else {"agent_name": "Funnel AI", "channel": "whatsapp", "system_instructions": ""}
+    )
+
+    deps = AgentDependencies(
+        tenant_config=tenant_cfg,
+        agent_config=wa_agent,
+        channel="whatsapp",
+        user_id=phone or email,
+        customer_name=name,
+    )
+
+    # PASO 1: Mensaje inmediato por WhatsApp
+    if step == 1:
+        log_txt = "Paso 1 omitido (prospecto sin teléfono)"
+        if phone:
+            prompt = (
+                f"Prospecto: {name}. Datos capturados: {ctx_data}. "
+                f"Instrucción del embudo para WhatsApp: {run['step1_wa_prompt']}"
+            )
+            try:
+                res = await asyncio.wait_for(support_agent.run(prompt, deps=deps), timeout=15.0)
+                msg_text = res.output.reply_text
+            except Exception:
+                msg_text = f"¡Hola {name}! Gracias por tu interés en {tenant_cfg['company_name']}. ¿En qué podemos ayudarte hoy?"
+
+            await save_message(tenant_id, "whatsapp", phone, name, "🚀 Embudo AI (Paso 1 WA)", msg_text, "sales_inquiry")
+            await send_outbound_message(tenant_id, "whatsapp", phone, msg_text)
+            log_txt = f"Paso 1 WhatsApp enviado a {phone}"
+
+        await advance_funnel_run(run_id, 2, int(run["step2_delay_mins"]), log_txt, completed=False)
+
+    # PASO 2: Correo electrónico profesional con branding (logo, foto, color, botón CTA)
+    elif step == 2:
+        log_txt = "Paso 2 omitido (prospecto sin correo)"
+        if email and "@" in email and run.get("step2_email_prompt"):
+            prompt = (
+                f"Redacta únicamente el cuerpo de un correo electrónico persuasivo y profesional para {name} ({email}). "
+                f"Contexto del prospecto: {ctx_data}. Instrucción: {run['step2_email_prompt']}"
+            )
+            try:
+                res = await asyncio.wait_for(support_agent.run(prompt, deps=deps), timeout=15.0)
+                email_body = res.output.reply_text
+            except Exception:
+                email_body = (
+                    f"Hola {name},\n\nGracias por ponerte en contacto con {tenant_cfg['company_name']}. "
+                    f"Quedamos a tu disposición para ayudarte a alcanzar tu objetivo."
+                )
+
+            subject = run.get("step2_email_subject") or f"Seguimiento — {tenant_cfg['company_name']}"
+            sent = await send_commercial_email(
+                email, subject, email_body, company_name=tenant_cfg["company_name"], tenant_cfg=tenant_cfg
+            )
+            log_txt = f"Paso 2 Email HTML {'enviado' if sent else 'fallido'} a {email}"
+
+        await advance_funnel_run(run_id, 3, int(run["step3_delay_mins"]), log_txt, completed=False)
+
+    # PASO 3: Seguimiento WhatsApp + SMS opcional (Twilio) + Retargeting Meta Ads
+    elif step == 3:
+        logs = []
+        if phone and run.get("step3_wa_prompt"):
+            prompt = (
+                f"Prospecto: {name}. Contexto: {ctx_data}. "
+                f"Instrucción seguimiento final WhatsApp: {run['step3_wa_prompt']}"
+            )
+            try:
+                res = await asyncio.wait_for(support_agent.run(prompt, deps=deps), timeout=15.0)
+                followup_text = res.output.reply_text
+            except Exception:
+                followup_text = f"Hola {name}, ¿pudiste revisar nuestra información? Avísame si deseas agendar una breve llamada."
+
+            await save_message(tenant_id, "whatsapp", phone, name, "🚀 Embudo AI (Paso 3 Follow-up)", followup_text, "sales_inquiry")
+            await send_outbound_message(tenant_id, "whatsapp", phone, followup_text)
+            logs.append(f"Follow-up WA enviado a {phone}")
+
+        if phone and run.get("step3_send_sms"):
+            sms_base = (run.get("step3_sms_prompt") or "").strip()
+            sms_text = sms_base or f"Hola {name}, te escribimos de {tenant_cfg['company_name']}. Revisa tu correo y WhatsApp para continuar."
+            _, sms_log = await send_sms_message(phone, sms_text, tenant_cfg=tenant_cfg, client=_http_client)
+            await save_message(tenant_id, "sms", phone, name, "📲 Embudo AI (SMS Rescate)", sms_text, "sales_inquiry")
+            logs.append(sms_log)
+
+        if run.get("sync_meta_retargeting"):
+            sync_res = await sync_lead_to_meta_custom_audience(
+                tenant_cfg.get("meta_audience_id", ""),
+                tenant_cfg.get("ads_access_token", ""),
+                email=email,
+                phone=phone,
+            )
+            logs.append(sync_res)
+
+        await advance_funnel_run(
+            run_id, 4, 0, " | ".join(logs) or "Embudo completado", completed=True
+        )

@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+pydantic
+pydantic-ai
+redis
+asyncpg
+python-dotenv
+httpx
+cryptography
+itsdangerous
+stripe
