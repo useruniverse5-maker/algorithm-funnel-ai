@@ -69,6 +69,6 @@ whatsapp-ai-agent-pro/
 ├── Dockerfile
 ├── docker-compose.yml       # Local stack (API + Worker + Postgres + Redis)
 ├── docker-compose.prod.yml  # Production template with Caddy HTTPS
-├── Caddyfile
+├── Caddyfile 
 ├── requirements.txt
 └── .env.example
