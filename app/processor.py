@@ -2,7 +2,7 @@ import asyncio
 from typing import Optional
 import httpx
 from app.ads_analyst import sync_lead_to_meta_custom_audience
-from app.agent import AgentDependencies, backup_agent, support_agent
+from app.agent import AgentDependencies, backup_agent, fallback_agent, support_agent
 from app.billing import PLAN_LIMITS
 from app.channels import fetch_meta_lead_details, send_channel_reply
 from app.config import DEFAULT_PHONE_NUMBER_ID, DEFAULT_WHATSAPP_TOKEN
@@ -70,12 +70,34 @@ async def _is_tenant_allowed_to_run_ai(tenant_cfg: dict) -> tuple[bool, str]:
     status = (tenant_cfg.get("subscription_status") or "trial").lower()
     if status in {"canceled", "past_due", "unpaid"}:
         return False, "Suscripción pausada por facturación. Actualiza tu plan en /settings."
-    plan = tenant_cfg.get("plan_tier", "growth")
-    limit = PLAN_LIMITS.get(plan, PLAN_LIMITS["growth"])["monthly_convs"]
+    plan = tenant_cfg.get("plan_tier", "trial")
+    limit = PLAN_LIMITS.get(plan, PLAN_LIMITS["trial"])["monthly_convs"]
     used = await get_monthly_usage_count(tenant_cfg["tenant_id"])
     if used >= limit:
         return False, f"Cuota mensual alcanzada ({used}/{limit} respuestas IA). Mejora tu plan en /settings."
     return True, ""
+
+
+async def _run_agent_with_fallback(prompt: str, deps: AgentDependencies) -> SupportDecision:
+    """Tries 3 distinct Gemini model pools so a 503 spike on one model never blocks the reply."""
+    candidates = [
+        ("PRIMARY", support_agent, 20.0),
+        ("BACKUP-1", backup_agent, 25.0),
+        ("BACKUP-2", fallback_agent, 25.0),
+    ]
+    for label, agent_instance, wait_secs in candidates:
+        try:
+            result = await asyncio.wait_for(agent_instance.run(prompt, deps=deps), timeout=wait_secs)
+            return result.output
+        except Exception as err:
+            print(f"[{label} GEMINI ERROR]: {type(err).__name__}: {err}")
+
+    return SupportDecision(
+        reply_text="Un momento por favor, te comunico ahora mismo con un especialista de nuestro equipo.",
+        intent="human_handoff",
+        escalate_to_human=True,
+        confidence_score=0.0,
+    )
 
 
 async def process_incoming_message(
@@ -152,22 +174,7 @@ async def process_incoming_message(
         customer_name=customer_name,
         recent_history=recent_history,
     )
-    try:
-        result = await asyncio.wait_for(support_agent.run(text, deps=deps), timeout=15.0)
-        decision: SupportDecision = result.output
-    except Exception as primary_err:
-        print(f"[PRIMARY GEMINI ERROR]: {type(primary_err).__name__}: {primary_err}")
-        try:
-            result = await asyncio.wait_for(backup_agent.run(text, deps=deps), timeout=15.0)
-            decision = result.output
-        except Exception as backup_err:
-            print(f"[BACKUP GEMINI ERROR]: {type(backup_err).__name__}: {backup_err}")
-            decision = SupportDecision(
-                reply_text="Un momento por favor, te comunico ahora mismo con un especialista de nuestro equipo.",
-                intent="human_handoff",
-                escalate_to_human=True,
-                confidence_score=0.0,
-            )
+    decision = await _run_agent_with_fallback(text, deps)
 
     agent_label = agent_cfg.get("agent_name", "AI Agent")
     await save_message(
@@ -256,11 +263,12 @@ async def execute_funnel_step(run: dict) -> None:
                 f"Prospecto: {name}. Datos capturados: {ctx_data}. "
                 f"Instrucción del embudo para WhatsApp: {run['step1_wa_prompt']}"
             )
-            try:
-                res = await asyncio.wait_for(support_agent.run(prompt, deps=deps), timeout=15.0)
-                msg_text = res.output.reply_text
-            except Exception:
-                msg_text = f"¡Hola {name}! Gracias por tu interés en {tenant_cfg['company_name']}. ¿En qué podemos ayudarte hoy?"
+            dec = await _run_agent_with_fallback(prompt, deps)
+            msg_text = (
+                dec.reply_text
+                if dec.intent != "human_handoff"
+                else f"¡Hola {name}! Gracias por tu interés en {tenant_cfg['company_name']}. ¿En qué podemos ayudarte hoy?"
+            )
 
             await save_message(tenant_id, "whatsapp", phone, name, "🚀 Embudo AI (Paso 1 WA)", msg_text, "sales_inquiry")
             await send_outbound_message(tenant_id, "whatsapp", phone, msg_text)
@@ -276,14 +284,15 @@ async def execute_funnel_step(run: dict) -> None:
                 f"Redacta únicamente el cuerpo de un correo electrónico persuasivo y profesional para {name} ({email}). "
                 f"Contexto del prospecto: {ctx_data}. Instrucción: {run['step2_email_prompt']}"
             )
-            try:
-                res = await asyncio.wait_for(support_agent.run(prompt, deps=deps), timeout=15.0)
-                email_body = res.output.reply_text
-            except Exception:
-                email_body = (
+            dec = await _run_agent_with_fallback(prompt, deps)
+            email_body = (
+                dec.reply_text
+                if dec.intent != "human_handoff"
+                else (
                     f"Hola {name},\n\nGracias por ponerte en contacto con {tenant_cfg['company_name']}. "
                     f"Quedamos a tu disposición para ayudarte a alcanzar tu objetivo."
                 )
+            )
 
             subject = run.get("step2_email_subject") or f"Seguimiento — {tenant_cfg['company_name']}"
             sent = await send_commercial_email(
@@ -301,11 +310,12 @@ async def execute_funnel_step(run: dict) -> None:
                 f"Prospecto: {name}. Contexto: {ctx_data}. "
                 f"Instrucción seguimiento final WhatsApp: {run['step3_wa_prompt']}"
             )
-            try:
-                res = await asyncio.wait_for(support_agent.run(prompt, deps=deps), timeout=15.0)
-                followup_text = res.output.reply_text
-            except Exception:
-                followup_text = f"Hola {name}, ¿pudiste revisar nuestra información? Avísame si deseas agendar una breve llamada."
+            dec = await _run_agent_with_fallback(prompt, deps)
+            followup_text = (
+                dec.reply_text
+                if dec.intent != "human_handoff"
+                else f"Hola {name}, ¿pudiste revisar nuestra información? Avísame si deseas agendar una breve llamada."
+            )
 
             await save_message(tenant_id, "whatsapp", phone, name, "🚀 Embudo AI (Paso 3 Follow-up)", followup_text, "sales_inquiry")
             await send_outbound_message(tenant_id, "whatsapp", phone, followup_text)

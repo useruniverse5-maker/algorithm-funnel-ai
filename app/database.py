@@ -4,12 +4,14 @@ import re
 import secrets
 from typing import Optional
 import asyncpg
+from app.auth_helpers import hash_invite_token, safe_avatar_src
 from app.config import (
     DATABASE_URL,
     DEFAULT_HUMAN_AGENT_PHONE,
     DEFAULT_PHONE_NUMBER_ID,
     DEFAULT_WHATSAPP_TOKEN,
 )
+from app.core.permissions import normalize_role
 from app.security import (
     decrypt_secret,
     encrypt_secret,
@@ -27,7 +29,7 @@ def _slugify(name: str) -> str:
 
 
 async def init_db() -> None:
-    """Initializes PostgreSQL pool and migrates SaaS V10.0 schema safely."""
+    """Initializes PostgreSQL pool and ensures base SaaS tables exist before Alembic migrations."""
     global _pool
     for attempt in range(8):
         try:
@@ -41,6 +43,7 @@ async def init_db() -> None:
                             tenant_id TEXT PRIMARY KEY,
                             company_name TEXT NOT NULL,
                             website TEXT NOT NULL DEFAULT '',
+                            company_logo_url TEXT NOT NULL DEFAULT '',
                             call_slots TEXT NOT NULL DEFAULT '10:30 AM, 4:30 PM, 6:30 PM',
                             escalation_rules TEXT NOT NULL DEFAULT 'Escalar si el cliente pide hablar con un especialista o expresa molestia.',
                             human_agent_phone TEXT NOT NULL DEFAULT '',
@@ -64,13 +67,14 @@ async def init_db() -> None:
                             encrypted_twilio_token TEXT NOT NULL DEFAULT '',
                             twilio_from_number TEXT NOT NULL DEFAULT '',
                             webhook_lead_key TEXT NOT NULL DEFAULT '',
-                            plan_tier TEXT NOT NULL DEFAULT 'growth',
+                            plan_tier TEXT NOT NULL DEFAULT 'trial',
                             stripe_customer_id TEXT NOT NULL DEFAULT '',
                             stripe_subscription_id TEXT NOT NULL DEFAULT '',
                             subscription_status TEXT NOT NULL DEFAULT 'trial',
                             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                         );
 
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS company_logo_url TEXT NOT NULL DEFAULT '';
                         ALTER TABLE tenants ADD COLUMN IF NOT EXISTS meta_ad_account_id TEXT NOT NULL DEFAULT '';
                         ALTER TABLE tenants ADD COLUMN IF NOT EXISTS meta_audience_id TEXT NOT NULL DEFAULT '';
                         ALTER TABLE tenants ADD COLUMN IF NOT EXISTS encrypted_ads_token TEXT NOT NULL DEFAULT '';
@@ -106,9 +110,31 @@ async def init_db() -> None:
                             tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
                             role TEXT NOT NULL DEFAULT 'owner',
                             auth_provider TEXT NOT NULL DEFAULT 'local',
+                            full_name TEXT NOT NULL DEFAULT '',
+                            avatar_url TEXT NOT NULL DEFAULT '',
+                            is_active BOOLEAN NOT NULL DEFAULT TRUE,
                             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                         );
                         ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider TEXT NOT NULL DEFAULT 'local';
+                        ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+                        UPDATE users SET role = 'owner' WHERE role IS NULL OR role = '';
+
+                        CREATE TABLE IF NOT EXISTS team_invites (
+                            id SERIAL PRIMARY KEY,
+                            tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+                            email TEXT NOT NULL,
+                            full_name TEXT NOT NULL DEFAULT '',
+                            role TEXT NOT NULL DEFAULT 'agent',
+                            token_hash TEXT UNIQUE NOT NULL,
+                            invited_by_email TEXT NOT NULL DEFAULT '',
+                            expires_at TIMESTAMPTZ NOT NULL,
+                            accepted_at TIMESTAMPTZ,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_team_invites_tenant
+                            ON team_invites (tenant_id, id DESC);
 
                         CREATE TABLE IF NOT EXISTS agents (
                             id SERIAL PRIMARY KEY,
@@ -227,8 +253,8 @@ async def init_db() -> None:
                             INSERT INTO tenants (
                                 tenant_id, company_name, website, call_slots,
                                 escalation_rules, human_agent_phone, webhook_lead_key,
-                                email_cta_text, email_cta_url, email_signature
-                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10);
+                                email_cta_text, email_cta_url, email_signature, plan_tier
+                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'agency');
                             """,
                             "algorithm",
                             "Algorithm Soluciones",
@@ -289,7 +315,7 @@ async def init_db() -> None:
                         )
                 finally:
                     await conn.execute("SELECT pg_advisory_unlock(101010);")
-            print("[POSTGRESQL]: SaaS V10.0 schema verified (Stripe + Branded Email + SMS + Google Ads).")
+            print("[POSTGRESQL]: SaaS Enterprise schema verified (3-tier RBAC + Team Invites + Billing).")
             return
         except Exception as exc:
             print(f"[POSTGRESQL RETRY {attempt + 1}/8]: {exc}")
@@ -308,19 +334,26 @@ async def register_tenant_and_owner(
     password: str,
     website: str = "",
     auth_provider: str = "local",
-    plan_tier: str = "growth",
+    plan_tier: str = "trial",
+    full_name: str = "",
+    avatar_url: str = "",
 ) -> tuple[str, int]:
     clean_email = email.strip().lower()
     tenant_id = _slugify(company_name)
     pwd_hash = hash_password(password)
     lead_key = secrets.token_hex(16)
-    safe_plan = plan_tier if plan_tier in {"starter", "growth", "agency"} else "growth"
+    safe_plan = plan_tier if plan_tier in {"trial", "starter", "growth", "agency"} else "trial"
+    display_name = (full_name.strip() or clean_email.split("@")[0].title())[:80]
+    safe_av = safe_avatar_src(avatar_url)
+
     async with _pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute(
                 """
-                INSERT INTO tenants (tenant_id, company_name, website, webhook_lead_key, plan_tier, email_signature)
-                VALUES ($1, $2, $3, $4, $5, $6);
+                INSERT INTO tenants (
+                    tenant_id, company_name, website, webhook_lead_key,
+                    plan_tier, subscription_status, email_signature
+                ) VALUES ($1, $2, $3, $4, $5, 'trial', $6);
                 """,
                 tenant_id,
                 company_name.strip()[:80],
@@ -331,13 +364,16 @@ async def register_tenant_and_owner(
             )
             user_id = await conn.fetchval(
                 """
-                INSERT INTO users (email, password_hash, tenant_id, role, auth_provider)
-                VALUES ($1, $2, $3, 'owner', $4) RETURNING id;
+                INSERT INTO users (
+                    email, password_hash, tenant_id, role, auth_provider, full_name, avatar_url, is_active
+                ) VALUES ($1, $2, $3, 'owner', $4, $5, $6, TRUE) RETURNING id;
                 """,
                 clean_email,
                 pwd_hash,
                 tenant_id,
                 auth_provider,
+                display_name,
+                safe_av,
             )
             await conn.execute(
                 """
@@ -378,7 +414,11 @@ async def register_tenant_and_owner(
 async def get_user_by_email(email: str) -> Optional[dict]:
     async with _pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT id, email, password_hash, tenant_id, role, auth_provider FROM users WHERE email = $1;",
+            """
+            SELECT id, email, password_hash, tenant_id, role, auth_provider,
+                   full_name, avatar_url, is_active, session_version
+            FROM users WHERE email = $1;
+            """,
             email.strip().lower(),
         )
         return dict(row) if row else None
@@ -387,7 +427,11 @@ async def get_user_by_email(email: str) -> Optional[dict]:
 async def get_user_by_id(user_id: int) -> Optional[dict]:
     async with _pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT id, email, password_hash, tenant_id, role FROM users WHERE id = $1;",
+            """
+            SELECT id, email, password_hash, tenant_id, role, auth_provider,
+                   full_name, avatar_url, is_active, session_version
+            FROM users WHERE id = $1;
+            """,
             user_id,
         )
         return dict(row) if row else None
@@ -397,8 +441,282 @@ async def update_user_password(user_id: int, new_password: str) -> None:
     pwd_hash = hash_password(new_password)
     async with _pool.acquire() as conn:
         await conn.execute(
-            "UPDATE users SET password_hash = $2 WHERE id = $1;", user_id, pwd_hash
+            "UPDATE users SET password_hash = $2, session_version = session_version + 1 WHERE id = $1;",
+            user_id,
+            pwd_hash,
         )
+async def bump_user_session_version(user_id: int) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET session_version = session_version + 1 WHERE id = $1;",
+            user_id,
+        )
+
+
+async def update_tenant_billing_and_region(
+    tenant_id: str,
+    default_currency: str,
+    billing_currency: str,
+    timezone: str,
+    overage_mode: str,
+    allowed_widget_origins: str,
+) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            """
+            UPDATE tenants SET
+                default_currency = $2,
+                billing_currency = $3,
+                timezone = $4,
+                overage_mode = $5,
+                allowed_widget_origins = $6
+            WHERE tenant_id = $1;
+            """,
+            tenant_id,
+            default_currency[:3],
+            billing_currency[:3],
+            timezone.strip()[:60] or "America/Mexico_City",
+            overage_mode[:20],
+            allowed_widget_origins.strip()[:500],
+        )       
+
+async def update_user_profile(
+    user_id: int, full_name: str, avatar_url: Optional[str] = None
+) -> None:
+    async with _pool.acquire() as conn:
+        if avatar_url is not None:
+            await conn.execute(
+                "UPDATE users SET full_name = $2, avatar_url = $3 WHERE id = $1;",
+                user_id,
+                full_name.strip()[:80],
+                safe_avatar_src(avatar_url),
+            )
+        else:
+            await conn.execute(
+                "UPDATE users SET full_name = $2 WHERE id = $1;",
+                user_id,
+                full_name.strip()[:80],
+            )
+
+
+async def update_company_logo(tenant_id: str, logo_url: str) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE tenants SET company_logo_url = $2 WHERE tenant_id = $1;",
+            tenant_id,
+            safe_avatar_src(logo_url),
+        )
+
+
+# --- Team & 3-Tier RBAC Management ---
+async def list_tenant_users(tenant_id: str) -> list[dict]:
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, email, role, auth_provider, full_name, avatar_url, is_active,
+                   to_char(created_at, 'DD/MM/YYYY') AS joined_at
+            FROM users WHERE tenant_id = $1
+            ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, id ASC;
+            """,
+            tenant_id,
+        )
+        return [dict(r) for r in rows]
+
+
+async def count_active_owners(tenant_id: str) -> int:
+    async with _pool.acquire() as conn:
+        val = await conn.fetchval(
+            "SELECT COUNT(*) FROM users WHERE tenant_id = $1 AND role = 'owner' AND is_active = TRUE;",
+            tenant_id,
+        )
+        return int(val or 0)
+
+
+async def create_team_user(
+    tenant_id: str,
+    email: str,
+    full_name: str,
+    role: str,
+    password: str,
+    auth_provider: str = "local",
+    avatar_url: str = "",
+) -> int:
+    clean_email = email.strip().lower()
+    safe_role = normalize_role(role)
+    display_name = (full_name.strip() or clean_email.split("@")[0].title())[:80]
+    pwd_hash = hash_password(password)
+    async with _pool.acquire() as conn:
+        uid = await conn.fetchval(
+            """
+            INSERT INTO users (
+                email, password_hash, tenant_id, role, auth_provider, full_name, avatar_url, is_active
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE)
+            RETURNING id;
+            """,
+            clean_email,
+            pwd_hash,
+            tenant_id,
+            safe_role,
+            auth_provider,
+            display_name,
+            safe_avatar_src(avatar_url),
+        )
+        return int(uid)
+
+
+async def set_user_role(tenant_id: str, target_user_id: int, new_role: str) -> None:
+    safe_role = normalize_role(new_role)
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET role = $3 WHERE tenant_id = $1 AND id = $2;",
+            tenant_id,
+            target_user_id,
+            safe_role,
+        )
+
+
+async def set_user_active(tenant_id: str, target_user_id: int, is_active: bool) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET is_active = $3 WHERE tenant_id = $1 AND id = $2;",
+            tenant_id,
+            target_user_id,
+            bool(is_active),
+        )
+
+
+async def delete_team_user(tenant_id: str, target_user_id: int) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM users WHERE tenant_id = $1 AND id = $2;",
+            tenant_id,
+            target_user_id,
+        )
+
+
+async def create_team_invite(
+    tenant_id: str,
+    email: str,
+    full_name: str,
+    role: str,
+    invited_by_email: str,
+    days_valid: int = 7,
+) -> str:
+    raw_token = secrets.token_urlsafe(32)
+    tok_hash = hash_invite_token(raw_token)
+    clean_email = email.strip().lower()
+    safe_role = normalize_role(role)
+    expires_at = datetime.now(timezone.utc) + timedelta(days=days_valid)
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            """
+            DELETE FROM team_invites
+            WHERE tenant_id = $1 AND email = $2 AND accepted_at IS NULL;
+            """,
+            tenant_id,
+            clean_email,
+        )
+        await conn.execute(
+            """
+            INSERT INTO team_invites (
+                tenant_id, email, full_name, role, token_hash, invited_by_email, expires_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7);
+            """,
+            tenant_id,
+            clean_email,
+            full_name.strip()[:80],
+            safe_role,
+            tok_hash,
+            invited_by_email.strip().lower()[:120],
+            expires_at,
+        )
+    return raw_token
+
+
+async def get_valid_invite_by_token(raw_token: str) -> Optional[dict]:
+    if not raw_token:
+        return None
+    tok_hash = hash_invite_token(raw_token)
+    async with _pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT i.*, t.company_name, t.company_logo_url
+            FROM team_invites i
+            JOIN tenants t ON t.tenant_id = i.tenant_id
+            WHERE i.token_hash = $1
+              AND i.accepted_at IS NULL
+              AND i.expires_at > NOW();
+            """,
+            tok_hash,
+        )
+        return dict(row) if row else None
+
+
+async def list_pending_invites(tenant_id: str) -> list[dict]:
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, email, full_name, role, invited_by_email,
+                   to_char(expires_at, 'DD/MM/YYYY') AS expires_label
+            FROM team_invites
+            WHERE tenant_id = $1 AND accepted_at IS NULL AND expires_at > NOW()
+            ORDER BY id DESC;
+            """,
+            tenant_id,
+        )
+        return [dict(r) for r in rows]
+
+
+async def revoke_invite(tenant_id: str, invite_id: int) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM team_invites WHERE tenant_id = $1 AND id = $2 AND accepted_at IS NULL;",
+            tenant_id,
+            invite_id,
+        )
+
+
+async def accept_team_invite(
+    raw_token: str,
+    full_name: str,
+    password: str,
+    auth_provider: str = "local",
+    avatar_url: str = "",
+) -> Optional[tuple[str, int, str]]:
+    tok_hash = hash_invite_token(raw_token)
+    pwd_hash = hash_password(password)
+    safe_av = safe_avatar_src(avatar_url)
+
+    async with _pool.acquire() as conn:
+        async with conn.transaction():
+            inv = await conn.fetchrow(
+                """
+                UPDATE team_invites
+                SET accepted_at = NOW()
+                WHERE token_hash = $1 AND accepted_at IS NULL AND expires_at > NOW()
+                RETURNING tenant_id, email, full_name, role;
+                """,
+                tok_hash,
+            )
+            if not inv:
+                return None
+            display_name = (full_name.strip() or inv["full_name"] or inv["email"].split("@")[0].title())[:80]
+            uid = await conn.fetchval(
+                """
+                INSERT INTO users (
+                    email, password_hash, tenant_id, role, auth_provider, full_name, avatar_url, is_active
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE)
+                RETURNING id;
+                """,
+                inv["email"],
+                pwd_hash,
+                inv["tenant_id"],
+                normalize_role(inv["role"]),
+                auth_provider,
+                display_name,
+                safe_av,
+            )
+            return inv["tenant_id"], int(uid), inv["email"]
 
 
 async def get_tenant_by_id(tenant_id: str) -> Optional[dict]:
@@ -422,7 +740,7 @@ async def update_tenant_subscription(
     stripe_subscription_id: str,
     subscription_status: str,
 ) -> None:
-    safe_plan = plan_tier if plan_tier in {"starter", "growth", "agency"} else "growth"
+    safe_plan = plan_tier if plan_tier in {"trial", "starter", "growth", "agency"} else "trial"
     async with _pool.acquire() as conn:
         await conn.execute(
             """

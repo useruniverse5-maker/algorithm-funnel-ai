@@ -1,0 +1,138 @@
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import html
+import os
+from urllib.parse import urlparse
+from fastapi import Depends, HTTPException, Request, status
+from app.config import IS_PRODUCTION
+from app.core.permissions import has_permission, normalize_role
+from app.database import get_tenant_by_id, get_user_by_email, get_user_by_id
+from app.security import verify_session_token
+from app.ui import render_app_shell
+
+COOKIE_NAME = "saas_session"
+TRUST_PROXY_HEADERS = os.getenv("TRUST_PROXY_HEADERS", "false").strip().lower() == "true"
+
+
+class PermissionDeniedError(Exception):
+    def __init__(self, tenant: dict, required_permission: str):
+        self.tenant = tenant
+        self.required_permission = required_permission
+
+
+def money_to_cents(value: str | int | float | Decimal | None) -> int:
+    """Convierte importes a centavos con Decimal exacto (sin errores binarios de float)."""
+    if value is None:
+        return 0
+    raw = str(value).strip().replace(",", ".")
+    if not raw:
+        return 0
+    try:
+        dec = Decimal(raw)
+    except InvalidOperation:
+        return 0
+    if dec <= 0:
+        return 0
+    return int((dec * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def get_client_ip(request: Request) -> str:
+    if TRUST_PROXY_HEADERS:
+        forwarded = request.headers.get("x-forwarded-for")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def verify_same_origin(request: Request) -> None:
+    origin = request.headers.get("origin") or request.headers.get("referer")
+    host = request.headers.get("host")
+    if IS_PRODUCTION and not origin:
+        raise HTTPException(status_code=403, detail="Missing Origin/Referer header.")
+    if origin and host:
+        parsed = urlparse(origin)
+        if parsed.netloc and parsed.netloc != host:
+            raise HTTPException(status_code=403, detail="CSRF origin mismatch blocked.")
+
+
+def notice_box(text: str, kind: str = "ok") -> str:
+    if not text:
+        return ""
+    if kind == "err":
+        return (
+            "<div style='background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.4);"
+            f"color:#fca5a5;padding:11px 14px;border-radius:10px;margin-bottom:16px;font-size:13px;'>⚠️ {html.escape(text)}</div>"
+        )
+    return (
+        "<div style='background:rgba(16,185,129,0.15);border:1px solid rgba(16,185,129,0.4);"
+        f"color:#6ee7b7;padding:11px 14px;border-radius:10px;margin-bottom:16px;font-size:13px;'>✅ {html.escape(text)}</div>"
+    )
+
+
+def shell(tenant: dict, active_tab: str, title: str, body: str) -> str:
+    return render_app_shell(
+        company=tenant["company_name"],
+        user_email=tenant["user_email"],
+        active_tab=active_tab,
+        title=title,
+        body=body,
+        user_name=tenant.get("user_name", ""),
+        user_role=tenant.get("user_role", "agent"),
+        user_avatar=tenant.get("user_avatar", ""),
+        company_logo=tenant.get("company_logo_url", ""),
+    )
+
+
+async def require_current_tenant(request: Request) -> dict:
+    session = verify_session_token(request.cookies.get(COOKIE_NAME, ""))
+    if not session:
+        raise HTTPException(status_code=status.HTTP_303_SEE_OTHER, headers={"Location": "/login"})
+
+    user = None
+    uid = session.get("uid") or session.get("user_id")
+    if uid is not None:
+        try:
+            user = await get_user_by_id(int(uid))
+        except Exception:
+            user = None
+    if not user and session.get("email"):
+        user = await get_user_by_email(session["email"])
+
+    if not user or user["tenant_id"] != session.get("tid"):
+        raise HTTPException(status_code=status.HTTP_303_SEE_OTHER, headers={"Location": "/login"})
+
+    if not user.get("is_active", True):
+        raise HTTPException(
+            status_code=status.HTTP_303_SEE_OTHER,
+            headers={"Location": "/login?error=Tu+cuenta+fue+desactivada+por+la+empresa"},
+        )
+
+    # Revocación instantánea si se cambió la contraseña o se cerraron todas las sesiones
+    token_sv = int(session.get("sv", 1))
+    db_sv = int(user.get("session_version", 1))
+    if token_sv != db_sv:
+        raise HTTPException(
+            status_code=status.HTTP_303_SEE_OTHER,
+            headers={"Location": "/login?error=Tu+sesión+fue+cerrada+por+seguridad.+Inicia+sesión+nuevamente"},
+        )
+
+    tenant = await get_tenant_by_id(user["tenant_id"])
+    if not tenant:
+        raise HTTPException(status_code=status.HTTP_303_SEE_OTHER, headers={"Location": "/login"})
+
+    tenant["user_id"] = user["id"]
+    tenant["user_email"] = user["email"]
+    tenant["user_role"] = normalize_role(user.get("role"))
+    tenant["user_name"] = user.get("full_name") or user["email"].split("@")[0].title()
+    tenant["user_avatar"] = user.get("avatar_url") or ""
+    tenant["auth_provider"] = user.get("auth_provider") or "local"
+    tenant["session_version"] = db_sv
+    return tenant
+
+
+def require_permission(permission: str):
+    async def _checker(tenant: dict = Depends(require_current_tenant)) -> dict:
+        if not has_permission(tenant.get("user_role"), permission):
+            raise PermissionDeniedError(tenant, permission)
+        return tenant
+
+    return _checker

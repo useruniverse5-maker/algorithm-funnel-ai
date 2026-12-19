@@ -92,8 +92,12 @@ _session_serializer = URLSafeTimedSerializer(SESSION_SECRET_KEY, salt="saas-sess
 _reset_serializer = URLSafeTimedSerializer(SESSION_SECRET_KEY, salt="password-reset-v10")
 
 
-def create_session_token(user_id: int, tenant_id: str, email: str) -> str:
-    return _session_serializer.dumps({"uid": user_id, "tid": tenant_id, "email": email})
+def create_session_token(
+    user_id: int, tenant_id: str, email: str, session_version: int = 1
+) -> str:
+    return _session_serializer.dumps(
+        {"uid": user_id, "tid": tenant_id, "email": email, "sv": int(session_version)}
+    )
 
 
 def verify_session_token(token: str, max_age_sec: int = 604_800) -> Optional[dict]:
