@@ -118,6 +118,8 @@ from app.database import (
 )
 from app.email_service import render_branded_email_html, send_commercial_email
 from app.modules.inventory.router import router as inventory_router
+from app.api.v1.router import router as api_v1_router
+from app.core.realtime import inbox_hub
 from app.modules.orders.router import router as orders_router
 from app.processor import (
     close_http_client,
@@ -316,7 +318,9 @@ async def lifespan(app: FastAPI):
     await init_redis()
     await init_db()
     await init_http_client()
+    await inbox_hub.start()
     yield
+    await inbox_hub.stop()
     await close_http_client()
     await close_db()
     await close_redis()
@@ -334,6 +338,7 @@ app = FastAPI(
 app.include_router(billing_router)
 app.include_router(inventory_router)
 app.include_router(orders_router)
+app.include_router(api_v1_router)
 
 
 @app.exception_handler(PermissionDeniedError)

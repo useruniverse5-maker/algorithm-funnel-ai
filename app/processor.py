@@ -3,9 +3,10 @@ from typing import Optional
 import httpx
 from app.ads_analyst import sync_lead_to_meta_custom_audience
 from app.agent import AgentDependencies, backup_agent, fallback_agent, support_agent
-from app.billing import PLAN_LIMITS
 from app.channels import fetch_meta_lead_details, send_channel_reply
 from app.config import DEFAULT_PHONE_NUMBER_ID, DEFAULT_WHATSAPP_TOKEN
+from app.core.quotas import evaluate_ai_quota
+from app.core.realtime import inbox_hub
 from app.database import (
     advance_funnel_run,
     enqueue_funnel_runs_for_trigger,
@@ -69,12 +70,16 @@ async def send_outbound_message(
 async def _is_tenant_allowed_to_run_ai(tenant_cfg: dict) -> tuple[bool, str]:
     status = (tenant_cfg.get("subscription_status") or "trial").lower()
     if status in {"canceled", "past_due", "unpaid"}:
-        return False, "Suscripción pausada por facturación. Actualiza tu plan en /settings."
-    plan = tenant_cfg.get("plan_tier", "trial")
-    limit = PLAN_LIMITS.get(plan, PLAN_LIMITS["trial"])["monthly_convs"]
+        return False, "Suscripción pausada por facturación. Actualiza tu plan en /billing."
+
     used = await get_monthly_usage_count(tenant_cfg["tenant_id"])
-    if used >= limit:
-        return False, f"Cuota mensual alcanzada ({used}/{limit} respuestas IA). Mejora tu plan en /settings."
+    quota = evaluate_ai_quota(tenant_cfg, used)
+    if not quota["allow_ai"]:
+        return (
+            False,
+            f"Cuota mensual alcanzada ({quota['used']}/{quota['limit']} respuestas IA en modo pausa). "
+            "Cambia de plan o activa excedente automático en /billing.",
+        )
     return True, ""
 
 
@@ -144,8 +149,20 @@ async def process_incoming_message(
         )
 
     recent_history = await get_recent_context(tenant_id, active_channel, user_phone, limit=8)
+    user_sender = f"👤 {customer_name}"
     await save_message(
-        tenant_id, active_channel, user_phone, customer_name, f"👤 {customer_name}", text
+        tenant_id, active_channel, user_phone, customer_name, user_sender, text
+    )
+    await inbox_hub.publish(
+        tenant_id,
+        "inbox.message",
+        {
+            "channel": active_channel,
+            "user_phone": user_phone,
+            "customer_name": customer_name,
+            "sender": user_sender,
+            "content": text,
+        },
     )
 
     if await is_ai_paused(tenant_id, active_channel, user_phone):
@@ -158,7 +175,22 @@ async def process_incoming_message(
 
     allowed, reason = await _is_tenant_allowed_to_run_ai(tenant_cfg)
     if not allowed:
-        await save_message(tenant_id, active_channel, user_phone, customer_name, "⚙️ Sistema", reason, "system")
+        await set_ai_paused(tenant_id, active_channel, user_phone, True)
+        await save_message(
+            tenant_id, active_channel, user_phone, customer_name, "⚙️ Sistema", reason, "system"
+        )
+        await inbox_hub.publish(
+            tenant_id,
+            "inbox.message",
+            {
+                "channel": active_channel,
+                "user_phone": user_phone,
+                "customer_name": customer_name,
+                "sender": "⚙️ Sistema",
+                "content": reason,
+                "ai_paused": True,
+            },
+        )
         return SupportDecision(
             reply_text="Un especialista de nuestro equipo te responderá en breve.",
             intent="human_handoff",
@@ -177,12 +209,13 @@ async def process_incoming_message(
     decision = await _run_agent_with_fallback(text, deps)
 
     agent_label = agent_cfg.get("agent_name", "AI Agent")
+    ai_sender = f"🤖 {agent_label} ({decision.intent})"
     await save_message(
         tenant_id,
         active_channel,
         user_phone,
         customer_name,
-        f"🤖 {agent_label} ({decision.intent})",
+        ai_sender,
         decision.reply_text,
         decision.intent,
     )
@@ -199,6 +232,19 @@ async def process_incoming_message(
                 f"Responde desde tu panel SaaS /inbox"
             )
             await send_outbound_message(tenant_id, "whatsapp", human_phone, alert)
+
+    await inbox_hub.publish(
+        tenant_id,
+        "inbox.message",
+        {
+            "channel": active_channel,
+            "user_phone": user_phone,
+            "customer_name": customer_name,
+            "sender": ai_sender,
+            "content": decision.reply_text,
+            "ai_paused": bool(decision.escalate_to_human),
+        },
+    )
 
     return decision
 
@@ -272,6 +318,11 @@ async def execute_funnel_step(run: dict) -> None:
 
             await save_message(tenant_id, "whatsapp", phone, name, "🚀 Embudo AI (Paso 1 WA)", msg_text, "sales_inquiry")
             await send_outbound_message(tenant_id, "whatsapp", phone, msg_text)
+            await inbox_hub.publish(
+                tenant_id,
+                "inbox.message",
+                {"channel": "whatsapp", "user_phone": phone, "customer_name": name, "sender": "🚀 Embudo AI (Paso 1 WA)", "content": msg_text},
+            )
             log_txt = f"Paso 1 WhatsApp enviado a {phone}"
 
         await advance_funnel_run(run_id, 2, int(run["step2_delay_mins"]), log_txt, completed=False)
@@ -319,6 +370,11 @@ async def execute_funnel_step(run: dict) -> None:
 
             await save_message(tenant_id, "whatsapp", phone, name, "🚀 Embudo AI (Paso 3 Follow-up)", followup_text, "sales_inquiry")
             await send_outbound_message(tenant_id, "whatsapp", phone, followup_text)
+            await inbox_hub.publish(
+                tenant_id,
+                "inbox.message",
+                {"channel": "whatsapp", "user_phone": phone, "customer_name": name, "sender": "🚀 Embudo AI (Paso 3 Follow-up)", "content": followup_text},
+            )
             logs.append(f"Follow-up WA enviado a {phone}")
 
         if phone and run.get("step3_send_sms"):
@@ -326,6 +382,11 @@ async def execute_funnel_step(run: dict) -> None:
             sms_text = sms_base or f"Hola {name}, te escribimos de {tenant_cfg['company_name']}. Revisa tu correo y WhatsApp para continuar."
             _, sms_log = await send_sms_message(phone, sms_text, tenant_cfg=tenant_cfg, client=_http_client)
             await save_message(tenant_id, "sms", phone, name, "📲 Embudo AI (SMS Rescate)", sms_text, "sales_inquiry")
+            await inbox_hub.publish(
+                tenant_id,
+                "inbox.message",
+                {"channel": "sms", "user_phone": phone, "customer_name": name, "sender": "📲 Embudo AI (SMS Rescate)", "content": sms_text},
+            )
             logs.append(sms_log)
 
         if run.get("sync_meta_retargeting"):
