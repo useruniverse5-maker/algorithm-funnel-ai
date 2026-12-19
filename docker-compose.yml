@@ -1,70 +1,57 @@
 services:
   api:
     build: .
-    env_file:
-      - .env
+    working_dir: /app
+    volumes:
+      - .:/app
     ports:
       - "8000:8000"
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
+    env_file:
+      - .env
     environment:
-      - ENVIRONMENT=development
-      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
-      - DATABASE_URL=${DATABASE_URL:-postgresql://${POSTGRES_USER:-agent_user}:${POSTGRES_PASSWORD:-agent_pass}@db:5432/agent_memory}
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-    volumes:
-      - ./app:/app/app
-      - ./tests:/app/tests
-      - ./landing:/app/landing
-    depends_on:
-      redis:
-        condition: service_healthy
-      db:
-        condition: service_healthy
+      - REDIS_URL=redis://redis:6379/0
+      - DATABASE_URL=postgresql://agent_user:agent_password@db:5432/agent_memory
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
     restart: unless-stopped
+    depends_on:
+      - redis
+      - db
 
   worker:
     build: .
+    working_dir: /app
+    volumes:
+      - .:/app
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
     env_file:
       - .env
     environment:
-      - ENVIRONMENT=development
-      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
-      - DATABASE_URL=${DATABASE_URL:-postgresql://${POSTGRES_USER:-agent_user}:${POSTGRES_PASSWORD:-agent_pass}@db:5432/agent_memory}
+      - REDIS_URL=redis://redis:6379/0
+      - DATABASE_URL=postgresql://agent_user:agent_password@db:5432/agent_memory
     command: python -m app.worker
-    volumes:
-      - ./app:/app/app
-    depends_on:
-      redis:
-        condition: service_healthy
-      db:
-        condition: service_healthy
     restart: unless-stopped
+    depends_on:
+      - redis
+      - db
 
   redis:
     image: redis:7-alpine
-    volumes:
-      - redis_data:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
     restart: unless-stopped
 
   db:
     image: pgvector/pgvector:pg16
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-agent_user}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agent_pass}
+      POSTGRES_USER: agent_user
+      POSTGRES_PASSWORD: agent_password
       POSTGRES_DB: agent_memory
     volumes:
       - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agent_user} -d agent_memory"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
     restart: unless-stopped
 
 volumes:
-  redis_data:
   postgres_data:
