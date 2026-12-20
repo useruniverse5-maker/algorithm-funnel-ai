@@ -4,6 +4,15 @@ import httpx
 GRAPH_BASE = "https://graph.facebook.com/v26.0"
 
 
+def normalize_whatsapp_number(phone: str) -> str:
+    """Normalizes WhatsApp numbers for Meta Cloud API (fixes Mexico 521 -> 52)."""
+    clean = str(phone or "").replace("+", "").strip()
+    digits = "".join(ch for ch in clean if ch.isdigit())
+    if digits.startswith("521") and len(digits) == 13:
+        return "52" + digits[3:]
+    return digits or clean
+
+
 def parse_meta_webhook(payload: dict) -> list[dict]:
     """Normalizes incoming webhooks from WhatsApp, Messenger, Instagram DM, and Meta Lead Ads."""
     events = []
@@ -126,7 +135,7 @@ async def send_channel_reply(
         return
 
     if not access_token:
-        print(f"[{channel.upper()} OUTBOX -> {recipient_id}]: {text}")
+        print(f"[{channel.upper()} OUTBOX -> {recipient_id}]: {text}", flush=True)
         return
 
     http = client or httpx.AsyncClient(timeout=10.0)
@@ -134,12 +143,12 @@ async def send_channel_reply(
 
     if channel == "whatsapp":
         if not channel_account_id:
-            print(f"[WHATSAPP OUTBOX (No Phone ID) -> {recipient_id}]: {text}")
+            print(f"[WHATSAPP OUTBOX (No Phone ID) -> {recipient_id}]: {text}", flush=True)
             return
         url = f"{GRAPH_BASE}/{channel_account_id}/messages"
         payload = {
             "messaging_product": "whatsapp",
-            "to": recipient_id.replace("+", "").strip(),
+            "to": normalize_whatsapp_number(recipient_id),
             "type": "text",
             "text": {"body": text},
         }
@@ -155,4 +164,4 @@ async def send_channel_reply(
 
     res = await http.post(url, json=payload, headers=headers)
     if res.status_code >= 400:
-        print(f"[{channel.upper()} API ERROR {res.status_code}]: {res.text}")
+        print(f"[{channel.upper()} API ERROR {res.status_code}]: {res.text}", flush=True)
