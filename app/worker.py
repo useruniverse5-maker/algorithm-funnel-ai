@@ -1,5 +1,6 @@
 import asyncio
 import signal
+from app.core.realtime import inbox_hub
 from app.database import close_db, fetch_due_funnel_runs, init_db
 from app.processor import (
     close_http_client,
@@ -38,7 +39,8 @@ async def run_worker() -> None:
     await init_redis()
     await init_db()
     await init_http_client()
-    print("[WORKER]: Ready (Queue Consumer + Omnichannel Funnel Scheduler active)...")
+    await inbox_hub.start(subscribe=False)
+    print("[WORKER]: Ready (Queue Consumer + Realtime Publisher + Omnichannel Funnel Scheduler active)...", flush=True)
 
     scheduler_task = asyncio.create_task(_funnel_scheduler_loop())
 
@@ -61,9 +63,10 @@ async def run_worker() -> None:
                         channel_account_id=job.get("channel_account_id"),
                     )
             except Exception as exc:
-                print(f"[WORKER JOB ERROR]: {exc}")
+                print(f"[WORKER JOB ERROR]: {exc}", flush=True)
     finally:
         scheduler_task.cancel()
+        await inbox_hub.stop()
         await close_http_client()
         await close_db()
         await close_redis()

@@ -23,8 +23,10 @@ def parse_meta_webhook(payload: dict) -> list[dict]:
             for change in entry.get("changes", []):
                 val = change.get("value", {})
                 phone_id = val.get("metadata", {}).get("phone_number_id")
-                contacts = val.get("contacts", [])
-                name = contacts[0]["profile"]["name"][:80] if contacts else "Cliente WhatsApp"
+                contacts = val.get("contacts") or []
+                first_contact = contacts[0] if contacts and isinstance(contacts[0], dict) else {}
+                profile = first_contact.get("profile") if isinstance(first_contact.get("profile"), dict) else {}
+                name = str(profile.get("name") or "Cliente WhatsApp")[:80]
                 for msg in val.get("messages", []):
                     text = msg.get("text", {}).get("body", "").strip()
                     if text:

@@ -45,12 +45,14 @@ def get_client_ip(request: Request) -> str:
 
 def verify_same_origin(request: Request) -> None:
     origin = request.headers.get("origin") or request.headers.get("referer")
-    host = request.headers.get("host")
+    host = (request.headers.get("host") or "").strip().lower()
+    forwarded_host = (request.headers.get("x-forwarded-host") or "").strip().lower()
     if IS_PRODUCTION and not origin:
         raise HTTPException(status_code=403, detail="Missing Origin/Referer header.")
-    if origin and host:
+    if origin and (host or forwarded_host):
         parsed = urlparse(origin)
-        if parsed.netloc and parsed.netloc != host:
+        allowed = {h for h in [host, *(fh.strip() for fh in forwarded_host.split(","))] if h}
+        if parsed.netloc and parsed.netloc.lower() not in allowed:
             raise HTTPException(status_code=403, detail="CSRF origin mismatch blocked.")
 
 

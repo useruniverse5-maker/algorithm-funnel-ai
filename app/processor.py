@@ -17,6 +17,7 @@ from app.database import (
     get_tenant_by_id,
     is_db_conversation_paused,
     list_tenant_agents,
+    pause_active_funnel_runs_for_contact,
     resolve_agent_for_webhook,
     save_lead,
     save_message,
@@ -48,8 +49,14 @@ async def is_ai_paused(tenant_id: str, channel: str, user_id: str) -> bool:
 
 
 async def set_ai_paused(tenant_id: str, channel: str, user_id: str, paused: bool) -> None:
-    await set_redis_ai_paused(tenant_id, channel, user_id, paused)
     await set_db_conversation_paused(tenant_id, channel, user_id, paused)
+    await set_redis_ai_paused(tenant_id, channel, user_id, paused)
+    if paused:
+        await pause_active_funnel_runs_for_contact(
+            tenant_id,
+            user_id,
+            "Pausado automáticamente: control tomado por equipo humano",
+        )
 
 
 async def send_outbound_message(
@@ -130,7 +137,7 @@ async def process_incoming_message(
         )
 
     tenant_id = agent_cfg["tenant_id"]
-    active_channel = agent_cfg["channel"]
+    active_channel = "web_widget" if channel == "web_widget" else agent_cfg["channel"]
     tenant_cfg = await get_tenant_by_id(tenant_id)
     if not tenant_cfg:
         return SupportDecision(
@@ -152,6 +159,11 @@ async def process_incoming_message(
     user_sender = f"👤 {customer_name}"
     await save_message(
         tenant_id, active_channel, user_phone, customer_name, user_sender, text
+    )
+    await pause_active_funnel_runs_for_contact(
+        tenant_id,
+        user_phone,
+        "Pausado automáticamente: el prospecto respondió",
     )
     await inbox_hub.publish(
         tenant_id,
@@ -286,6 +298,14 @@ async def execute_funnel_step(run: dict) -> None:
     allowed, reason = await _is_tenant_allowed_to_run_ai(tenant_cfg)
     if not allowed:
         await advance_funnel_run(run_id, step, 0, f"Detenido: {reason}", completed=True)
+        return
+
+    if phone and await is_ai_paused(tenant_id, "whatsapp", phone):
+        await pause_active_funnel_runs_for_contact(
+            tenant_id,
+            phone,
+            "Pausado automáticamente: conversación bajo control humano",
+        )
         return
 
     agents = await list_tenant_agents(tenant_id)

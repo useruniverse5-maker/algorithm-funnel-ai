@@ -1,5 +1,6 @@
 import html
 from app.auth_helpers import safe_avatar_src
+from app.config import FREE_TRIAL_DAYS
 from app.core.permissions import has_permission, normalize_role
 
 THEME_INIT_SCRIPT = """
@@ -37,6 +38,7 @@ THEME_TOGGLE_SCRIPT = """
 
 NAV_ICONS = {
     "inbox": '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+    "crm": '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="5" height="18" rx="1"/><rect x="10" y="3" width="5" height="12" rx="1"/><rect x="17" y="3" width="5" height="15" rx="1"/></svg>',
     "orders": '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>',
     "inventory": '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>',
     "funnels": '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>',
@@ -224,6 +226,110 @@ SAAS_CSS = """
   .ctx-box { background: var(--card-2); border: 1px solid var(--border); border-radius: 12px; padding: 12px; font-size: 12.5px; }
   .ctx-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin-bottom: 8px; }
 
+  .lead-card {
+    display: block; width: 100%; text-align: left; font-family: inherit; color: var(--text);
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 9px 10px; margin-bottom: 7px; cursor: pointer;
+    transition: border-color .15s ease, background .15s ease, transform .12s ease;
+  }
+  .lead-card:last-child { margin-bottom: 0; }
+  .lead-card:hover { border-color: var(--primary); background: rgba(99, 102, 241, 0.1); transform: translateY(-1px); }
+  .lead-card-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 3px; }
+  .lead-meta-row { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin-top: 6px; }
+  .lead-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; }
+  .lead-pill-ai { background: rgba(16, 185, 129, 0.16); color: #10b981; }
+  .lead-pill-human { background: rgba(56, 189, 248, 0.16); color: var(--cyan); }
+  .lead-pill-escalated { background: rgba(239, 68, 68, 0.18); color: #f87171; }
+  .lead-pill-status { background: rgba(99, 102, 241, 0.18); color: #a5b4fc; }
+
+  .crm-drawer-backdrop {
+    position: fixed; inset: 0; z-index: 900; background: rgba(2, 6, 23, 0.65);
+    backdrop-filter: blur(4px); display: none; justify-content: flex-end;
+  }
+  .crm-drawer-backdrop.open { display: flex; }
+  .crm-drawer {
+    width: 100%; max-width: 470px; height: 100%; background: var(--card);
+    border-left: 1px solid var(--border); box-shadow: -12px 0 40px rgba(0, 0, 0, 0.5);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .crm-drawer-head {
+    padding: 16px 20px; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;
+    background: var(--card-2);
+  }
+  .crm-drawer-body {
+    flex: 1; overflow-y: auto; padding: 18px 20px; display: flex; flex-direction: column; gap: 14px;
+  }
+  .crm-sec {
+    background: var(--card-2); border: 1px solid var(--border); border-radius: 12px; padding: 13px 14px;
+  }
+  .crm-sec-lbl {
+    font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--muted); margin-bottom: 6px;
+  }
+
+  .kpi-grid-6 { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; margin-bottom: 16px; }
+  .view-switch {
+    display: inline-flex; gap: 4px; padding: 4px; border-radius: 11px;
+    background: var(--card-2); border: 1px solid var(--border);
+  }
+  .view-btn {
+    background: transparent; border: none; color: var(--muted);
+    padding: 6px 13px; border-radius: 8px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+    font-family: inherit; transition: background .15s, color .15s;
+  }
+  .view-btn.active { background: linear-gradient(135deg, var(--primary), var(--primary-2)); color: #fff; }
+
+  .kanban-board {
+    display: grid; grid-template-columns: repeat(6, minmax(230px, 1fr));
+    gap: 12px; overflow-x: auto; padding-bottom: 10px; align-items: start;
+  }
+  .kanban-col {
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+    display: flex; flex-direction: column; min-height: 440px; max-height: calc(100vh - 300px);
+    transition: border-color .15s, background .15s;
+  }
+  .kanban-col.drag-over { border-color: var(--primary); background: rgba(99, 102, 241, 0.08); }
+  .kanban-col-head {
+    padding: 12px 13px; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    background: var(--card-2); border-radius: 14px 14px 0 0;
+  }
+  .kanban-col-body {
+    flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 9px;
+  }
+  .kanban-card {
+    background: var(--card-2); border: 1px solid var(--border); border-radius: 11px;
+    padding: 11px; cursor: grab; transition: border-color .15s, transform .12s, box-shadow .15s;
+  }
+  .kanban-card:hover { border-color: var(--primary); transform: translateY(-1px); box-shadow: 0 8px 20px rgba(0,0,0,0.28); }
+  .kanban-card.dragging { opacity: 0.45; cursor: grabbing; }
+  .kanban-quick-sel {
+    background: var(--card); color: var(--muted); border: 1px solid var(--border);
+    border-radius: 7px; padding: 3px 6px; font-size: 11px; font-family: inherit; width: 100%; margin-top: 8px; cursor: pointer;
+  }
+  .kanban-quick-sel:hover { border-color: var(--primary); color: var(--text); }
+  .crm-table-row { cursor: pointer; transition: background .12s; }
+  .crm-table-row:hover { background: rgba(99, 102, 241, 0.08); }
+
+  .crm-modal-backdrop {
+    position: fixed; inset: 0; z-index: 950; background: rgba(2, 6, 23, 0.7);
+    backdrop-filter: blur(4px); display: none; align-items: center; justify-content: center; padding: 20px;
+  }
+  .crm-modal-backdrop.open { display: flex; }
+  .crm-modal {
+    width: 100%; max-width: 520px; background: var(--card); border: 1px solid var(--border);
+    border-radius: 16px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55); overflow: hidden;
+  }
+  .crm-modal-head {
+    padding: 15px 20px; border-bottom: 1px solid var(--border); background: var(--card-2);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .crm-modal-body { padding: 18px 20px; display: flex; flex-direction: column; gap: 11px; }
+
+  @media (max-width: 1240px) { .kpi-grid-6 { grid-template-columns: repeat(3, 1fr); } }
+  @media (max-width: 720px) { .kpi-grid-6 { grid-template-columns: repeat(2, 1fr); } }
+
   .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; }
   table.clean { width: 100%; border-collapse: collapse; min-width: 560px; font-size: 13px; }
   table.clean th, table.clean td { padding: 11px 14px; border-bottom: 1px solid var(--border); text-align: left; }
@@ -291,6 +397,7 @@ def render_app_shell(
 
     operacion_links = (
         _link("inbox", "/inbox", "Inbox & CRM")
+        + _link("crm", "/crm", "CRM & Pipeline")
         + _link("orders", "/orders", "Ventas y Órdenes")
         + _link("inventory", "/inventory", "Inventario y Stock")
     )
@@ -387,7 +494,7 @@ def render_landing_page() -> str:
           Convierte leads de Meta Ads, Google Ads, formularios web y Shopify en ventas con agentes de IA, control de stock en vivo, órdenes y exportación limpia para tu contador.
         </p>
         <div style="display:flex;gap:12px;justify-content:center;flex-wrap:wrap;">
-          <a href="/signup" class="btn btn-emerald" style="padding:12px 22px;">Probar 14 días gratis</a>
+          <a href="/signup" class="btn btn-emerald" style="padding:12px 22px;">{f"Probar {FREE_TRIAL_DAYS} días gratis" if FREE_TRIAL_DAYS > 0 else "Empezar ahora"}</a>
           <a href="/login" class="btn btn-ghost" style="padding:12px 22px;">Iniciar sesión</a>
         </div>
       </div>

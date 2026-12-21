@@ -7,6 +7,7 @@ import json
 import secrets
 import time
 from urllib.parse import quote, urlencode
+import asyncpg
 import httpx
 from fastapi import (
     BackgroundTasks,
@@ -42,6 +43,7 @@ from app.config import (
     APP_BASE_URL,
     APP_SECRET,
     DEBUG_DOCS,
+    FREE_TRIAL_DAYS,
     GOOGLE_CLIENT_ID,
     GOOGLE_CLIENT_SECRET,
     IS_PRODUCTION,
@@ -74,6 +76,7 @@ from app.core.quotas import (
 )
 from app.core.rate_limit import check_rate_limit, is_widget_origin_allowed
 from app.database import (
+    LEAD_STATUSES,
     accept_team_invite,
     add_knowledge_doc,
     bump_user_session_version,
@@ -95,6 +98,7 @@ from app.database import (
     get_user_by_id,
     get_valid_invite_by_token,
     init_db,
+    list_crm_leads,
     list_funnels,
     list_pending_invites,
     list_recent_funnel_runs,
@@ -109,6 +113,7 @@ from app.database import (
     set_user_role,
     toggle_agent_status,
     toggle_funnel,
+    update_agent,
     update_company_logo,
     update_tenant_billing_and_region,
     update_tenant_email_branding,
@@ -170,7 +175,11 @@ CHANNEL_BADGES = {
 
 PLAN_LABELS = {
     "starter": "Starter ($1,290 MXN / 69 € al mes)",
-    "growth": "Growth ($2,990 MXN / 149 € al mes · 14 días gratis)",
+    "growth": (
+        f"Growth ($2,990 MXN / 149 € al mes · {FREE_TRIAL_DAYS} días gratis)"
+        if FREE_TRIAL_DAYS > 0
+        else "Growth ($2,990 MXN / 149 € al mes)"
+    ),
     "agency": "Agency / Scale ($5,990 MXN / 329 € al mes)",
     "setup": "Setup llave en mano",
 }
@@ -187,30 +196,84 @@ GOOGLE_SVG = (
 INBOX_JS = """
 <script>
   (function() {
-    var rows = Array.prototype.slice.call(document.querySelectorAll(".conv-row"));
-    var threads = Array.prototype.slice.call(document.querySelectorAll(".thread-pane"));
-    var ctxs = Array.prototype.slice.call(document.querySelectorAll(".ctx-pane"));
     var searchInp = document.getElementById("ibxSearch");
     var pills = Array.prototype.slice.call(document.querySelectorAll(".fpill"));
     var simBtn = document.getElementById("toggleSimBtn");
     var simBox = document.getElementById("simPanel");
+    var wsBadge = document.getElementById("wsStatusBadge");
     var activeChannel = "all";
+    var activeKey = "";
 
-    function selectChat(idx) {
-      rows.forEach(function(r) { r.classList.toggle("active", r.getAttribute("data-idx") === idx); });
-      threads.forEach(function(t) { t.classList.toggle("active", t.getAttribute("data-idx") === idx); });
-      ctxs.forEach(function(c) { c.classList.toggle("active", c.getAttribute("data-idx") === idx); });
+    var CHANNEL_BADGES_JS = {
+      whatsapp: ["🟢 WhatsApp", "#065f46", "#a7f3d0"],
+      messenger: ["🔵 Messenger", "#1e3a8a", "#bfdbfe"],
+      instagram: ["🟣 Instagram", "#701a75", "#f5d0fe"],
+      web_widget: ["🌐 Web Chat", "#0f766e", "#99f6e4"],
+      email_agent: ["✉️ Agente Email", "#3730a3", "#c7d2fe"],
+      sms: ["📲 SMS Twilio", "#4c1d95", "#ddd6fe"],
+      meta_ads_copilot: ["📊 Copiloto Ads", "#92400e", "#fde68a"],
+      meta_lead_ads: ["🎯 Meta Lead Ads", "#831843", "#fbcfe8"],
+      google_ads: ["🔍 Google Ads", "#1e40af", "#bfdbfe"],
+      web_form: ["📝 Formulario Web", "#155e75", "#a5f3fc"],
+      shopify: ["🛍️ Shopify", "#064e3b", "#6ee7b7"]
+    };
+
+    function esc(s) {
+      return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function convKey(ch, phone) {
+      return String(ch || "") + "::" + String(phone || "");
+    }
+
+    function getRows() { return Array.prototype.slice.call(document.querySelectorAll(".conv-row")); }
+    function getThreads() { return Array.prototype.slice.call(document.querySelectorAll(".thread-pane")); }
+    function getCtxs() { return Array.prototype.slice.call(document.querySelectorAll(".ctx-pane")); }
+
+    function selectChatByKey(key) {
+      if (!key) return;
+      activeKey = key;
+      try { sessionStorage.setItem("inbox_active_key", key); } catch (e) {}
+      getRows().forEach(function(r) { r.classList.toggle("active", r.getAttribute("data-key") === key); });
+      getThreads().forEach(function(t) { t.classList.toggle("active", t.getAttribute("data-key") === key); });
+      getCtxs().forEach(function(c) { c.classList.toggle("active", c.getAttribute("data-key") === key); });
       var activeMsgs = document.querySelector(".thread-pane.active .thread-msgs");
       if (activeMsgs) activeMsgs.scrollTop = activeMsgs.scrollHeight;
     }
 
-    rows.forEach(function(r) {
-      r.addEventListener("click", function() { selectChat(r.getAttribute("data-idx")); });
-    });
+    function bindRowEvents(root) {
+      (root || document).querySelectorAll(".conv-row").forEach(function(r) {
+        if (r.dataset.bound) return;
+        r.dataset.bound = "1";
+        r.addEventListener("click", function() { selectChatByKey(r.getAttribute("data-key")); });
+      });
+      (root || document).querySelectorAll("[data-focus-reply]").forEach(function(btn) {
+        if (btn.dataset.bound) return;
+        btn.dataset.bound = "1";
+        btn.addEventListener("click", function() {
+          var inp = document.querySelector(".thread-pane.active input[name='reply_text']");
+          if (inp) inp.focus();
+        });
+      });
+      (root || document).querySelectorAll("form[action='/inbox/simulate'], form[action='/inbox/reply']").forEach(function(f) {
+        if (f.dataset.bound) return;
+        f.dataset.bound = "1";
+        f.addEventListener("submit", function() {
+          var b = f.querySelector("button[type='submit']");
+          if (b) { b.disabled = true; b.textContent = "Enviando..."; }
+        });
+      });
+    }
 
     function applyFilter() {
       var q = (searchInp ? searchInp.value : "").toLowerCase().trim();
-      var firstVisible = null;
+      var firstVisibleKey = null;
+      var rows = getRows();
       rows.forEach(function(r) {
         var ch = r.getAttribute("data-channel") || "";
         var hay = (r.getAttribute("data-search") || "").toLowerCase();
@@ -218,12 +281,45 @@ INBOX_JS = """
         var okQ = !q || hay.indexOf(q) !== -1;
         var show = okCh && okQ;
         r.style.display = show ? "flex" : "none";
-        if (show && firstVisible === null) firstVisible = r.getAttribute("data-idx");
+        if (show && firstVisibleKey === null) firstVisibleKey = r.getAttribute("data-key");
       });
       var currentActive = document.querySelector(".conv-row.active");
-      if ((!currentActive || currentActive.style.display === "none") && firstVisible !== null) {
-        selectChat(firstVisible);
+      if ((!currentActive || currentActive.style.display === "none") && firstVisibleKey !== null) {
+        selectChatByKey(firstVisibleKey);
       }
+    }
+
+    bindRowEvents(document);
+
+    var urlParams = new URLSearchParams(window.location.search || "");
+    var paramChat = urlParams.get("chat") || "";
+    var paramPhone = urlParams.get("phone") || "";
+    var savedKey = "";
+    try { savedKey = sessionStorage.getItem("inbox_active_key") || ""; } catch (e) {}
+    var initialRow = null;
+    if (paramChat) {
+      initialRow = document.querySelector('.conv-row[data-key="' + CSS.escape(paramChat) + '"]');
+    }
+    if (!initialRow && (paramChat || paramPhone)) {
+      var targetPhone = paramPhone || (paramChat.split("::")[1] || "");
+      if (targetPhone) {
+        var allInitRows = getRows();
+        for (var idxR = 0; idxR < allInitRows.length; idxR++) {
+          if ((allInitRows[idxR].getAttribute("data-key") || "").endsWith("::" + targetPhone)) {
+            initialRow = allInitRows[idxR];
+            break;
+          }
+        }
+      }
+    }
+    if (!initialRow && savedKey) {
+      initialRow = document.querySelector('.conv-row[data-key="' + CSS.escape(savedKey) + '"]');
+    }
+    if (initialRow) {
+      selectChatByKey(initialRow.getAttribute("data-key"));
+    } else {
+      var firstRow = document.querySelector(".conv-row.active") || document.querySelector(".conv-row");
+      if (firstRow) selectChatByKey(firstRow.getAttribute("data-key"));
     }
 
     if (searchInp) searchInp.addEventListener("input", applyFilter);
@@ -240,21 +336,555 @@ INBOX_JS = """
       simBtn.addEventListener("click", function() { simBox.classList.toggle("open"); });
     }
 
-    document.querySelectorAll("[data-focus-reply]").forEach(function(btn) {
-      btn.addEventListener("click", function() {
-        var inp = document.querySelector(".thread-pane.active input[name='reply_text']");
-        if (inp) inp.focus();
+    function setWsBadge(connected) {
+      if (!wsBadge) return;
+      if (connected) {
+        wsBadge.textContent = "● En vivo";
+        wsBadge.style.background = "rgba(16,185,129,0.16)";
+        wsBadge.style.color = "#10b981";
+      } else {
+        wsBadge.textContent = "○ Sincronizando...";
+        wsBadge.style.background = "rgba(245,158,11,0.16)";
+        wsBadge.style.color = "#f59e0b";
+      }
+    }
+
+    function renderBubblesHtml(msgs) {
+      if (!msgs || !msgs.length) {
+        return "<div style='color:var(--muted);font-size:13px;'>Sin mensajes todavía.</div>";
+      }
+      return msgs.map(function(m) {
+        var sender = String(m.sender || "");
+        var cls = sender.indexOf("👤") === 0 ? "in" : "out";
+        return '<div class="bubble-wrap ' + cls + '">' +
+          '<div class="bubble-meta">' + esc(sender) + ' · ' + esc(m.time || "") + '</div>' +
+          '<div class="bubble">' + esc(m.content || "") + '</div></div>';
+      }).join("");
+    }
+
+    function renderStatusControls(ch, phone, paused) {
+      var badge = paused
+        ? '<span class="badge" style="background:rgba(239,68,68,0.18);color:#f87171;">🔴 Escalado (IA Pausada)</span>'
+        : '<span class="badge" style="background:rgba(16,185,129,0.18);color:#10b981;">🟢 IA Activa</span>';
+      var btn = paused
+        ? '<form method="post" action="/inbox/resume" style="display:inline;margin:0;">' +
+          '<input type="hidden" name="channel" value="' + esc(ch) + '">' +
+          '<input type="hidden" name="user_phone" value="' + esc(phone) + '">' +
+          '<button type="submit" class="btn btn-primary" style="padding:6px 12px;font-size:12px;">▶ Reactivar IA</button></form>'
+        : "";
+      return badge + btn;
+    }
+
+    function applyInboxData(data) {
+      if (!data) return;
+      var stats = data.stats || {};
+      var elConvs = document.getElementById("kpiConvs");
+      var elEsc = document.getElementById("kpiEscalated");
+      var elLeads = document.getElementById("kpiLeads");
+      var elAgents = document.getElementById("kpiAgents");
+      if (elConvs) elConvs.textContent = String(stats.conversations || 0);
+      if (elEsc) {
+        elEsc.textContent = String(stats.escalated || 0);
+        elEsc.style.color = stats.escalated ? "#f87171" : "var(--accent)";
+      }
+      if (elLeads) elLeads.textContent = String(stats.leads || 0);
+      if (elAgents) elAgents.textContent = String(stats.active_agents || 0);
+
+      var convs = data.conversations || [];
+      var listWrap = document.querySelector(".conv-scroll");
+      var threadsCol = document.getElementById("ibxThreadsCol");
+      var ctxCol = document.getElementById("ibxCtxCol");
+
+      if (!listWrap || !threadsCol || !ctxCol) {
+        if (convs.length > 0 && document.activeElement && document.activeElement.tagName !== "INPUT") {
+          window.location.reload();
+        }
+        return;
+      }
+
+      var leads = data.leads || [];
+      var leadsByPhone = {};
+      leads.forEach(function(l) {
+        (leadsByPhone[l.user_phone] = leadsByPhone[l.user_phone] || []).push(l);
       });
+
+      function handlerPillClass(mode) {
+        if (mode === "human") return "lead-pill-human";
+        if (mode === "escalated") return "lead-pill-escalated";
+        return "lead-pill-ai";
+      }
+
+      function renderLeadCardJs(l, isGlobal) {
+        var chForConv = l.conv_channel || l.channel || "whatsapp";
+        var targetKey = convKey(chForConv, l.user_phone || "");
+        var mode = l.handler_mode || "ai";
+        var hBadge = l.handler_badge || "🤖 Atendido por IA";
+        var hName = l.handler_name ? (" · " + l.handler_name) : "";
+        var st = l.status || "Nuevo";
+        var topLine = isGlobal
+          ? ("<strong>" + esc(l.client_name) + "</strong><span class='lead-pill lead-pill-status'>" + esc(st) + "</span>")
+          : ("<span style='color:var(--cyan);font-weight:700;'>" + esc(l.service_needed) + "</span><span class='lead-pill lead-pill-status'>" + esc(st) + "</span>");
+        var subLine = isGlobal
+          ? ("<div style='color:var(--cyan);font-size:11.5px;font-weight:600;'>" + esc(l.service_needed) + "</div><div style='color:var(--muted);font-size:11px;'>" + esc(l.channel) + " · " + esc(l.user_phone) + "</div>")
+          : ("<div style='color:var(--muted);font-size:11.5px;margin-top:2px;'>" + esc(String(l.project_goal || "").slice(0, 90)) + "</div>");
+        return '<button type="button" class="lead-card" data-lead-id="' + esc(l.id) + '" data-conv-key="' + esc(targetKey) + '" data-is-global="' + (isGlobal ? "1" : "0") + '">' +
+          '<div class="lead-card-top">' + topLine + '</div>' +
+          subLine +
+          '<div class="lead-meta-row"><span class="lead-pill ' + handlerPillClass(mode) + '">' + esc(hBadge + hName) + '</span></div>' +
+        '</button>';
+      }
+
+      var recentGlobalHtml = leads.slice(0, 8).map(function(l) {
+        return renderLeadCardJs(l, true);
+      }).join("") || "<div style='color:var(--muted);font-size:12px;'>Sin leads recientes aún.</div>";
+
+      var agentName = threadsCol.getAttribute("data-agent-name") || "Agente";
+
+      convs.forEach(function(conv) {
+        var ch = conv.channel || "whatsapp";
+        var phone = conv.user_phone || "";
+        var key = convKey(ch, phone);
+        var cname = conv.customer_name || phone;
+        var paused = !!conv.ai_paused;
+        var msgs = conv.messages || [];
+        var lastMsg = msgs.length ? msgs[msgs.length - 1] : { content: "Sin mensajes todavía", time: "" };
+        var badgeInfo = CHANNEL_BADGES_JS[ch] || [ch, "#334155", "#f8fafc"];
+        var initial = (cname.slice(0, 1) || phone.slice(0, 1) || "U").toUpperCase();
+        var searchBlob = (cname + " " + phone + " " + ch + " " + (lastMsg.content || "")).toLowerCase();
+
+        // Update or create conversation row
+        var row = listWrap.querySelector('.conv-row[data-key="' + CSS.escape(key) + '"]');
+        var rowHtml =
+          '<div class="avatar">' + esc(initial) + '</div>' +
+          '<div class="conv-meta">' +
+            '<div class="conv-top">' +
+              '<strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + (paused ? "🔴 " : "🟢 ") + esc(cname) + '</strong>' +
+              '<span style="font-size:11px;color:var(--muted);">' + esc(lastMsg.time || "") + '</span>' +
+            '</div>' +
+            '<div style="margin-top:2px;"><span class="badge" style="background:' + badgeInfo[1] + ';color:' + badgeInfo[2] + ';padding:2px 7px;font-size:10px;">' + esc(badgeInfo[0]) + '</span></div>' +
+            '<div class="conv-preview">' + esc(String(lastMsg.content || "").slice(0, 65)) + '</div>' +
+          '</div>';
+        if (!row) {
+          row = document.createElement("button");
+          row.type = "button";
+          row.className = "conv-row" + (key === activeKey ? " active" : "");
+          row.setAttribute("data-key", key);
+          row.setAttribute("data-channel", ch);
+        }
+        row.setAttribute("data-search", searchBlob);
+        row.innerHTML = rowHtml;
+        listWrap.appendChild(row);
+
+        // Update or create thread pane (preserving input draft)
+        var pane = threadsCol.querySelector('.thread-pane[data-key="' + CSS.escape(key) + '"]');
+        if (!pane) {
+          pane = document.createElement("div");
+          pane.className = "thread-pane" + (key === activeKey ? " active" : "");
+          pane.setAttribute("data-key", key);
+          pane.innerHTML =
+            '<div class="thread-head">' +
+              '<div style="display:flex;align-items:center;gap:10px;">' +
+                '<div class="avatar">' + esc(initial) + '</div>' +
+                '<div>' +
+                  '<div class="thread-cname" style="font-weight:700;font-size:14.5px;">' + esc(cname) + '</div>' +
+                  '<div style="font-size:12px;color:var(--muted);">' + esc(phone) + ' · ' + esc(badgeInfo[0]) + '</div>' +
+                '</div>' +
+              '</div>' +
+              '<div class="thread-status-wrap" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' + renderStatusControls(ch, phone, paused) + '</div>' +
+            '</div>' +
+            '<div class="thread-msgs">' + renderBubblesHtml(msgs) + '</div>' +
+            '<form method="post" action="/inbox/reply" class="composer">' +
+              '<input type="hidden" name="channel" value="' + esc(ch) + '">' +
+              '<input type="hidden" name="user_phone" value="' + esc(phone) + '">' +
+              '<input class="input" name="reply_text" maxlength="1500" placeholder="Responder como ' + esc(agentName) + '..." required>' +
+              '<button type="submit" class="btn btn-emerald">Enviar</button>' +
+            '</form>';
+          threadsCol.appendChild(pane);
+        } else {
+          var nameEl = pane.querySelector(".thread-cname");
+          if (nameEl) nameEl.textContent = cname;
+          var statusWrap = pane.querySelector(".thread-status-wrap");
+          if (statusWrap) {
+            var newStatusHtml = renderStatusControls(ch, phone, paused);
+            if (statusWrap.getAttribute("data-paused") !== String(paused)) {
+              statusWrap.innerHTML = newStatusHtml;
+              statusWrap.setAttribute("data-paused", String(paused));
+            }
+          }
+          var msgsBox = pane.querySelector(".thread-msgs");
+          if (msgsBox) {
+            var wasNearBottom = (msgsBox.scrollHeight - msgsBox.scrollTop - msgsBox.clientHeight) < 80;
+            var newHtml = renderBubblesHtml(msgs);
+            if (msgsBox.getAttribute("data-msg-count") !== String(msgs.length) || msgsBox.innerHTML !== newHtml) {
+              msgsBox.innerHTML = newHtml;
+              msgsBox.setAttribute("data-msg-count", String(msgs.length));
+              if (wasNearBottom) msgsBox.scrollTop = msgsBox.scrollHeight;
+            }
+          }
+        }
+
+        // Update or create context pane
+        var ctx = ctxCol.querySelector('.ctx-pane[data-key="' + CSS.escape(key) + '"]');
+        var contactLeads = (leadsByPhone[phone] || []).map(function(l) {
+          return renderLeadCardJs(l, false);
+        }).join("") || "<div style='color:var(--muted);'>Sin ficha calificada aún.</div>";
+        if (!ctx) {
+          ctx = document.createElement("div");
+          ctx.className = "ctx-pane" + (key === activeKey ? " active" : "");
+          ctx.setAttribute("data-key", key);
+          ctx.innerHTML =
+            '<div class="ctx-box">' +
+              '<div class="ctx-title">Perfil de Contacto</div>' +
+              '<div style="font-weight:700;font-size:14px;">' + esc(cname) + '</div>' +
+              '<div style="color:var(--muted);margin-top:2px;">' + esc(phone) + '</div>' +
+              '<div style="margin-top:8px;"><span class="badge" style="background:' + badgeInfo[1] + ';color:' + badgeInfo[2] + ';">' + esc(badgeInfo[0]) + '</span></div>' +
+              '<div style="margin-top:10px;"><button type="button" data-focus-reply="1" class="btn btn-ghost" style="width:100%;font-size:12px;">✍️ Tomar control humano</button></div>' +
+            '</div>' +
+            '<div class="ctx-box"><div class="ctx-title">CRM · Leads de este contacto</div><div class="ctx-contact-leads">' + contactLeads + '</div></div>' +
+            '<div class="ctx-box"><div class="ctx-title">Últimos leads globales</div><div class="ctx-global-leads">' + recentGlobalHtml + '</div></div>';
+          ctxCol.appendChild(ctx);
+        } else {
+          var cLeadsEl = ctx.querySelector(".ctx-contact-leads");
+          if (cLeadsEl) cLeadsEl.innerHTML = contactLeads;
+          var gLeadsEl = ctx.querySelector(".ctx-global-leads");
+          if (gLeadsEl) gLeadsEl.innerHTML = recentGlobalHtml;
+        }
+      });
+
+      bindRowEvents(document);
+      if (!activeKey && convs.length) {
+        selectChatByKey(convKey(convs[0].channel, convs[0].user_phone));
+      } else if (activeKey) {
+        getRows().forEach(function(r) { r.classList.toggle("active", r.getAttribute("data-key") === activeKey); });
+        getThreads().forEach(function(t) { t.classList.toggle("active", t.getAttribute("data-key") === activeKey); });
+        getCtxs().forEach(function(c) { c.classList.toggle("active", c.getAttribute("data-key") === activeKey); });
+      }
+      applyFilter();
+    }
+
+    var syncInFlight = false;
+    var syncQueued = false;
+    var syncTimer = null;
+
+    function syncInbox() {
+      if (syncInFlight) { syncQueued = true; return; }
+      syncInFlight = true;
+      fetch("/api/v1/inbox", { cache: "no-store", credentials: "same-origin" })
+        .then(function(r) { return r.ok ? r.json() : null; })
+        .then(function(data) { if (data) applyInboxData(data); })
+        .catch(function() {})
+        .finally(function() {
+          syncInFlight = false;
+          if (syncQueued) {
+            syncQueued = false;
+            scheduleSync(150);
+          }
+        });
+    }
+
+    function scheduleSync(delayMs) {
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(syncInbox, delayMs || 150);
+    }
+
+    // WebSocket en tiempo real con keepalive anti-timeout (Cloudflare Tunnel ~100s) + fallback polling
+    var ws = null;
+    var wsConnected = false;
+    var pingTimer = null;
+    var reconnectDelay = 1500;
+
+    function connectWs() {
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+      var proto = window.location.protocol === "https:" ? "wss://" : "ws://";
+      try {
+        ws = new WebSocket(proto + window.location.host + "/ws/inbox");
+      } catch (e) {
+        setWsBadge(false);
+        return;
+      }
+
+      ws.onopen = function() {
+        wsConnected = true;
+        reconnectDelay = 1500;
+        setWsBadge(true);
+        if (pingTimer) clearInterval(pingTimer);
+        pingTimer = setInterval(function() {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            try { ws.send("ping"); } catch (e) {}
+          }
+        }, 25000);
+        scheduleSync(100);
+      };
+
+      ws.onmessage = function(ev) {
+        try {
+          var msg = JSON.parse(ev.data || "{}");
+          if (msg.type === "ping") {
+            if (ws && ws.readyState === WebSocket.OPEN) ws.send("ping");
+            return;
+          }
+          if (msg.type === "inbox.message" || msg.type === "inbox.ai_status" || msg.type === "inbox.lead_updated") {
+            scheduleSync(120);
+            if (currentLeadId && drawerBackdrop && drawerBackdrop.classList.contains("open")) {
+              loadLeadDetail(currentLeadId, false);
+            }
+          }
+        } catch (e) {}
+      };
+
+      ws.onclose = function() {
+        wsConnected = false;
+        setWsBadge(false);
+        if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+        var wait = reconnectDelay;
+        reconnectDelay = Math.min(reconnectDelay * 1.7, 15000);
+        setTimeout(connectWs, wait);
+      };
+
+      ws.onerror = function() {
+        try { ws.close(); } catch (e) {}
+      };
+    }
+
+    connectWs();
+
+    // Polling de respaldo cuando WS está desconectado (cada 4s) o red de seguridad (cada 20s)
+    var tick = 0;
+    setInterval(function() {
+      if (document.hidden) return;
+      tick++;
+      if (!wsConnected || tick % 5 === 0) {
+        syncInbox();
+      }
+    }, 4000);
+
+    document.addEventListener("visibilitychange", function() {
+      if (!document.hidden) {
+        if (!wsConnected) connectWs();
+        scheduleSync(100);
+      }
     });
 
-    var firstMsgs = document.querySelector(".thread-pane.active .thread-msgs");
-    if (firstMsgs) firstMsgs.scrollTop = firstMsgs.scrollHeight;
+    // --- CRM Interactivo: Drawer de detalle de Lead, Estado, Notas y Control IA/Humano ---
+    var drawerBackdrop = document.getElementById("crmLeadBackdrop");
+    var drawerBody = document.getElementById("crmLeadBody");
+    var drawerTitle = document.getElementById("crmLeadTitle");
+    var drawerSub = document.getElementById("crmLeadSub");
+    var drawerClose = document.getElementById("crmLeadClose");
+    var currentLeadId = null;
 
-    document.querySelectorAll("form[action='/inbox/simulate'], form[action='/inbox/reply']").forEach(function(f) {
-      f.addEventListener("submit", function() {
-        var b = f.querySelector("button[type='submit']");
-        if (b) { b.disabled = true; b.textContent = "Enviando..."; }
+    function closeLeadDrawer() {
+      if (drawerBackdrop) drawerBackdrop.classList.remove("open");
+      currentLeadId = null;
+    }
+
+    if (drawerClose) drawerClose.addEventListener("click", closeLeadDrawer);
+    if (drawerBackdrop) {
+      drawerBackdrop.addEventListener("click", function(ev) {
+        if (ev.target === drawerBackdrop) closeLeadDrawer();
       });
+    }
+    document.addEventListener("keydown", function(ev) {
+      if (ev.key === "Escape") closeLeadDrawer();
+    });
+
+    function jumpToConversation(convKeyVal) {
+      if (!convKeyVal) return false;
+      var targetRow = document.querySelector('.conv-row[data-key="' + CSS.escape(convKeyVal) + '"]');
+      if (!targetRow) {
+        var phonePart = convKeyVal.split("::")[1] || "";
+        if (phonePart) {
+          var allRows = getRows();
+          for (var i = 0; i < allRows.length; i++) {
+            var k = allRows[i].getAttribute("data-key") || "";
+            if (k.endsWith("::" + phonePart)) {
+              targetRow = allRows[i];
+              convKeyVal = k;
+              break;
+            }
+          }
+        }
+      }
+      if (targetRow) {
+        activeChannel = "all";
+        pills.forEach(function(p) { p.classList.toggle("active", p.getAttribute("data-filter") === "all"); });
+        if (searchInp) searchInp.value = "";
+        applyFilter();
+        selectChatByKey(convKeyVal);
+        targetRow.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        return true;
+      }
+      return false;
+    }
+
+    function renderLeadDrawer(payload) {
+      var l = payload.lead || {};
+      var team = payload.team || [];
+      var statuses = payload.statuses || ["Nuevo", "Calificado", "En Seguimiento", "Propuesta Enviada", "Ganado", "Perdido"];
+      var badgeInfo = CHANNEL_BADGES_JS[l.channel] || [l.channel || "canal", "#334155", "#f8fafc"];
+      var hMode = l.handler_mode || "ai";
+      var hClass = hMode === "human" ? "lead-pill-human" : (hMode === "escalated" ? "lead-pill-escalated" : "lead-pill-ai");
+      var hTitle = l.handler_badge || "🤖 Atendido por IA";
+      var hDetail = l.handler_name || "";
+      var convCh = l.conv_channel || l.channel || "whatsapp";
+      var convPhone = l.conv_user_phone || l.user_phone || "";
+      var targetKey = convKey(convCh, convPhone);
+
+      if (drawerTitle) drawerTitle.textContent = l.client_name || "Detalle de Lead";
+      if (drawerSub) drawerSub.textContent = (l.user_phone || "") + " · Creado: " + (l.created_at || "—");
+
+      var funnelHtml = "<div style='font-size:12.5px;color:var(--muted);'>No inscrito en ningún Embudo de Venta IA.</div>";
+      if (l.funnel) {
+        var f = l.funnel;
+        var fColors = {
+          active: ["rgba(16,185,129,0.16)", "#10b981", "🟢 Activo"],
+          paused: ["rgba(245,158,11,0.16)", "#f59e0b", "⏸️ Pausado"],
+          completed: ["rgba(99,102,241,0.18)", "#a5b4fc", "✅ Completado"]
+        };
+        var fc = fColors[f.status] || ["rgba(148,163,184,0.16)", "#cbd5e1", f.status];
+        funnelHtml =
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+            '<strong style="font-size:13px;">🚀 ' + esc(f.funnel_name) + '</strong>' +
+            '<span class="badge" style="background:' + fc[0] + ';color:' + fc[1] + ';">' + esc(fc[2]) + ' · Paso ' + esc(f.current_step) + '</span>' +
+          '</div>' +
+          '<div style="font-size:12px;color:var(--muted);margin-top:6px;">' + esc(f.last_log || "En cola de ejecución") + '</div>';
+      }
+
+      var statusOpts = statuses.map(function(s) {
+        return '<option value="' + esc(s) + '"' + (s === l.status ? " selected" : "") + '>' + esc(s) + '</option>';
+      }).join("");
+      var teamOpts = '<option value="">— Sin asignar —</option>' + team.map(function(m) {
+        var sel = (l.assigned_user_id && Number(l.assigned_user_id) === Number(m.id)) ? " selected" : "";
+        return '<option value="' + esc(m.id) + '"' + sel + '>' + esc(m.full_name) + ' (' + esc(m.role) + ')</option>';
+      }).join("");
+
+      var toggleBtnLabel = l.ai_paused ? "▶ Devolver a IA" : "✍️ Tomar control humano";
+      var toggleBtnCls = l.ai_paused ? "btn btn-primary" : "btn btn-ghost";
+      var toggleAction = l.ai_paused ? "resume" : "takeover";
+
+      drawerBody.innerHTML =
+        '<div class="crm-sec">' +
+          '<div class="crm-sec-lbl">Atención en tiempo real</div>' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
+            '<span class="lead-pill ' + hClass + '" style="font-size:12px;padding:5px 11px;">' + esc(hTitle) + '</span>' +
+            '<span class="badge" style="background:' + badgeInfo[1] + ';color:' + badgeInfo[2] + ';">' + esc(badgeInfo[0]) + '</span>' +
+          '</div>' +
+          '<div style="font-size:13px;margin-top:8px;color:var(--text);">Responsable actual: <strong>' + esc(hDetail || "Sin asignar") + '</strong></div>' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">' +
+            '<button type="button" id="crmGoConvBtn" class="btn btn-emerald" style="flex:1;font-size:12px;">💬 Ir a la conversación</button>' +
+            '<button type="button" id="crmToggleAiBtn" data-action="' + toggleAction + '" class="' + toggleBtnCls + '" style="flex:1;font-size:12px;">' + toggleBtnLabel + '</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="crm-sec">' +
+          '<div class="crm-sec-lbl">Detalle comercial del Lead</div>' +
+          '<div style="font-size:12.5px;display:grid;gap:6px;">' +
+            '<div><span style="color:var(--muted);">Servicio de interés:</span> <strong style="color:var(--cyan);">' + esc(l.service_needed || "—") + '</strong></div>' +
+            '<div><span style="color:var(--muted);">Resumen / Objetivo:</span><div style="margin-top:3px;color:var(--text);">' + esc(l.project_goal || "Sin resumen.") + '</div></div>' +
+            '<div><span style="color:var(--muted);">Contacto:</span> ' + esc(l.user_phone || "—") + ' · <span style="color:var(--muted);">Fecha:</span> ' + esc(l.created_at || "—") + '</div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="crm-sec">' +
+          '<div class="crm-sec-lbl">Embudo de Venta IA</div>' +
+          funnelHtml +
+        '</div>' +
+        '<form id="crmLeadForm" class="crm-sec" style="display:flex;flex-direction:column;gap:10px;">' +
+          '<div class="crm-sec-lbl">Gestión CRM</div>' +
+          '<div><label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Estado del Lead</label>' +
+            '<select id="crmLeadStatus" class="select">' + statusOpts + '</select></div>' +
+          '<div><label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Asignar a miembro del equipo</label>' +
+            '<select id="crmLeadAssignee" class="select">' + teamOpts + '</select></div>' +
+          '<div><label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Notas internas</label>' +
+            '<textarea id="crmLeadNotes" class="textarea" rows="3" maxlength="2000" placeholder="Acuerdos, presupuesto, seguimiento...">' + esc(l.notes || "") + '</textarea></div>' +
+          '<div id="crmSaveFeedback" style="font-size:12px;min-height:18px;"></div>' +
+          '<button type="submit" class="btn btn-primary" style="width:100%;">💾 Guardar ficha CRM</button>' +
+        '</form>';
+
+      var goBtn = document.getElementById("crmGoConvBtn");
+      if (goBtn) {
+        goBtn.addEventListener("click", function() {
+          var found = jumpToConversation(targetKey);
+          closeLeadDrawer();
+          if (found) {
+            var inp = document.querySelector(".thread-pane.active input[name='reply_text']");
+            if (inp) inp.focus();
+          }
+        });
+      }
+
+      var togBtn = document.getElementById("crmToggleAiBtn");
+      if (togBtn) {
+        togBtn.addEventListener("click", function() {
+          var act = togBtn.getAttribute("data-action");
+          var endpoint = act === "resume" ? "/api/v1/inbox/resume" : "/api/v1/inbox/takeover";
+          togBtn.disabled = true;
+          fetch(endpoint, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ channel: convCh, user_phone: convPhone })
+          })
+            .then(function(r) { return r.ok ? r.json() : Promise.reject(); })
+            .then(function() {
+              loadLeadDetail(l.id, false);
+              scheduleSync(100);
+            })
+            .catch(function() { togBtn.disabled = false; });
+        });
+      }
+
+      var form = document.getElementById("crmLeadForm");
+      if (form) {
+        form.addEventListener("submit", function(ev) {
+          ev.preventDefault();
+          var fb = document.getElementById("crmSaveFeedback");
+          var rawUid = document.getElementById("crmLeadAssignee").value;
+          var bodyObj = {
+            status: document.getElementById("crmLeadStatus").value,
+            notes: document.getElementById("crmLeadNotes").value,
+            assigned_user_id: rawUid ? Number(rawUid) : null
+          };
+          if (fb) { fb.style.color = "var(--muted)"; fb.textContent = "Guardando..."; }
+          fetch("/api/v1/leads/" + encodeURIComponent(l.id), {
+            method: "PATCH",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(bodyObj)
+          })
+            .then(function(r) { return r.ok ? r.json() : Promise.reject(); })
+            .then(function() {
+              if (fb) { fb.style.color = "#10b981"; fb.textContent = "✅ Ficha CRM guardada correctamente."; }
+              scheduleSync(100);
+            })
+            .catch(function() {
+              if (fb) { fb.style.color = "#f87171"; fb.textContent = "⚠️ No se pudo guardar la ficha."; }
+            });
+        });
+      }
+    }
+
+    function loadLeadDetail(leadId, openNow) {
+      currentLeadId = leadId;
+      if (openNow && drawerBackdrop) {
+        drawerBackdrop.classList.add("open");
+        if (drawerBody) drawerBody.innerHTML = "<div style='color:var(--muted);font-size:13px;padding:12px;'>Cargando ficha del lead...</div>";
+      }
+      fetch("/api/v1/leads/" + encodeURIComponent(leadId), { cache: "no-store", credentials: "same-origin" })
+        .then(function(r) { return r.ok ? r.json() : Promise.reject(); })
+        .then(function(payload) { renderLeadDrawer(payload); })
+        .catch(function() {
+          if (drawerBody) drawerBody.innerHTML = "<div style='color:#f87171;font-size:13px;'>No se pudo cargar el detalle de este lead.</div>";
+        });
+    }
+
+    document.addEventListener("click", function(ev) {
+      var card = ev.target && ev.target.closest ? ev.target.closest(".lead-card") : null;
+      if (!card) return;
+      var lid = card.getAttribute("data-lead-id");
+      if (!lid) return;
+      if (card.getAttribute("data-is-global") === "1") {
+        jumpToConversation(card.getAttribute("data-conv-key") || "");
+      }
+      loadLeadDetail(lid, true);
     });
   })();
 </script>
@@ -372,7 +1002,7 @@ async def add_security_headers(request: Request, call_next):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; "
+        "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; "
         "script-src 'self' 'unsafe-inline'; "
         "form-action 'self' https://checkout.stripe.com https://billing.stripe.com; "
         "frame-ancestors 'none';"
@@ -519,11 +1149,17 @@ async def login_submit(request: Request, email: str = Form(...), password: str =
 async def signup_page(error: str = Query(""), plan: str = Query(""), billing: str = Query("")):
     plan_key = plan.strip().lower()
     billing_txt = " · Anual (-16 %)" if billing.strip().lower() == "annual" else ""
+    plan_suffix = " · Sin cobro hoy" if FREE_TRIAL_DAYS > 0 else " · Activación inmediata"
+    default_badge_txt = (
+        f"Prueba gratuita de {FREE_TRIAL_DAYS} días · Sin tarjeta"
+        if FREE_TRIAL_DAYS > 0
+        else "Activación inmediata · Planes flexibles sin permanencia"
+    )
     plan_badge = (
         f"<div class='badge' style='background:rgba(99,102,241,0.18);color:#818cf8;border:1px solid rgba(99,102,241,0.35);margin-bottom:14px;'>"
-        f"Plan de interés: {html.escape(PLAN_LABELS[plan_key])}{html.escape(billing_txt)} · Sin cobro hoy</div>"
+        f"Plan seleccionado: {html.escape(PLAN_LABELS[plan_key])}{html.escape(billing_txt)}{plan_suffix}</div>"
         if plan_key in PLAN_LABELS
-        else "<div class='badge' style='background:rgba(16,185,129,0.14);color:#10b981;border:1px solid rgba(16,185,129,0.3);margin-bottom:14px;'>Prueba gratuita de 14 días · Sin tarjeta</div>"
+        else f"<div class='badge' style='background:rgba(16,185,129,0.14);color:#10b981;border:1px solid rgba(16,185,129,0.3);margin-bottom:14px;'>{default_badge_txt}</div>"
     )
     return f"""
     <!DOCTYPE html><html lang="es">
@@ -587,8 +1223,13 @@ async def signup_submit(
         full_name=full_name,
     )
     token = _make_session_token(user_id, tenant_id, email.strip().lower(), 1)
+    saved_msg = (
+        f"Cuenta+creada+en+prueba+gratuita+de+{FREE_TRIAL_DAYS}+días"
+        if FREE_TRIAL_DAYS > 0
+        else "Cuenta+empresarial+creada+correctamente"
+    )
     resp = RedirectResponse(
-        url="/funnels?saved=Cuenta+creada+en+prueba+gratuita+de+14+días", status_code=303
+        url=f"/funnels?saved={saved_msg}", status_code=303
     )
     _set_auth_cookie(resp, token)
     return resp
@@ -1493,7 +2134,15 @@ async def billing_page(
 
     cat = get_currency_catalog(bill_curr)
     plan_info = get_plan_spec(plan_key, bill_curr)
-    sub_status = (tenant.get("subscription_status") or "trial").upper()
+    raw_sub_status = (tenant.get("subscription_status") or "trial").strip().lower()
+    sub_status_labels = {
+        "trial": f"PRUEBA ({FREE_TRIAL_DAYS} DÍAS)" if FREE_TRIAL_DAYS > 0 else "PENDIENTE DE PLAN",
+        "active": "ACTIVA",
+        "past_due": "PAGO PENDIENTE",
+        "canceled": "CANCELADA",
+        "unpaid": "IMPAGADA",
+    }
+    sub_status = sub_status_labels.get(raw_sub_status, raw_sub_status.upper())
     used_convs = await get_monthly_usage_count(tenant["tenant_id"])
     quota = evaluate_ai_quota(tenant, used_convs)
     pct_bar = min(100, quota["pct"])
@@ -1904,11 +2553,43 @@ async def omnichannel_inbox(tenant: dict = Depends(require_permission("inbox.ope
     for l in leads:
         leads_by_phone.setdefault(l["user_phone"], []).append(l)
 
+    def _lead_card_html(l: dict, is_global: bool = False) -> str:
+        mode = l.get("handler_mode") or "ai"
+        pill_cls = (
+            "lead-pill-human"
+            if mode == "human"
+            else ("lead-pill-escalated" if mode == "escalated" else "lead-pill-ai")
+        )
+        h_badge = l.get("handler_badge") or "🤖 Atendido por IA"
+        h_name = l.get("handler_name") or ""
+        h_txt = f"{h_badge} · {h_name}" if h_name else h_badge
+        st = l.get("status") or "Nuevo"
+        ch_for_conv = l.get("conv_channel") or l.get("channel") or "whatsapp"
+        target_key = html.escape(f"{ch_for_conv}::{l['user_phone']}", quote=True)
+        top_line = (
+            f"<strong>{html.escape(l['client_name'])}</strong>"
+            f"<span class='lead-pill lead-pill-status'>{html.escape(st)}</span>"
+            if is_global
+            else f"<span style='color:var(--cyan);font-weight:700;'>{html.escape(l['service_needed'])}</span>"
+            f"<span class='lead-pill lead-pill-status'>{html.escape(st)}</span>"
+        )
+        sub_line = (
+            f"<div style='color:var(--cyan);font-size:11.5px;font-weight:600;'>{html.escape(l['service_needed'])}</div>"
+            f"<div style='color:var(--muted);font-size:11px;'>{html.escape(l['channel'])} · {html.escape(l['user_phone'])}</div>"
+            if is_global
+            else f"<div style='color:var(--muted);font-size:11.5px;margin-top:2px;'>{html.escape(str(l.get('project_goal', ''))[:90])}</div>"
+        )
+        return (
+            f'<button type="button" class="lead-card" data-lead-id="{l["id"]}" '
+            f'data-conv-key="{target_key}" data-is-global="{"1" if is_global else "0"}">'
+            f'<div class="lead-card-top">{top_line}</div>'
+            f"{sub_line}"
+            f'<div class="lead-meta-row"><span class="lead-pill {pill_cls}">{html.escape(h_txt)}</span></div>'
+            f"</button>"
+        )
+
     recent_leads_global = "".join(
-        f"<div style='padding:8px 0;border-bottom:1px solid var(--border);font-size:12px;'>"
-        f"<strong>{html.escape(l['client_name'])}</strong> · <span style='color:var(--cyan);'>{html.escape(l['service_needed'])}</span>"
-        f"<div style='color:var(--muted);font-size:11px;'>{html.escape(l['channel'])} · {html.escape(l['user_phone'])}</div></div>"
-        for l in leads[:5]
+        _lead_card_html(l, is_global=True) for l in leads[:8]
     ) or "<div style='color:var(--muted);font-size:12px;'>Sin leads recientes aún.</div>"
 
     list_html = threads_html = ctxs_html = ""
@@ -1922,8 +2603,9 @@ async def omnichannel_inbox(tenant: dict = Depends(require_permission("inbox.ope
         last_msg = msgs[-1] if msgs else {"content": "Sin mensajes todavía", "time": ""}
         search_blob = html.escape(f"{cname} {phone} {ch} {last_msg.get('content', '')}", quote=True)
 
+        conv_key = html.escape(f"{ch}::{phone}", quote=True)
         list_html += f"""
-        <button type="button" class="conv-row{active_cls}" data-idx="{idx}" data-channel="{html.escape(ch)}" data-search="{search_blob}">
+        <button type="button" class="conv-row{active_cls}" data-idx="{idx}" data-key="{conv_key}" data-channel="{html.escape(ch)}" data-search="{search_blob}">
           <div class="avatar">{initial}</div>
           <div class="conv-meta">
             <div class="conv-top">
@@ -1956,18 +2638,18 @@ async def omnichannel_inbox(tenant: dict = Depends(require_permission("inbox.ope
         )
 
         threads_html += f"""
-        <div class="thread-pane{active_cls}" data-idx="{idx}">
+        <div class="thread-pane{active_cls}" data-idx="{idx}" data-key="{conv_key}">
           <div class="thread-head">
             <div style="display:flex;align-items:center;gap:10px;">
               <div class="avatar">{initial}</div>
               <div>
-                <div style="font-weight:700;font-size:14.5px;">{html.escape(cname)}</div>
+                <div class="thread-cname" style="font-weight:700;font-size:14.5px;">{html.escape(cname)}</div>
                 <div style="font-size:12px;color:var(--muted);">{html.escape(phone)} · {html.escape(ch_label)}</div>
               </div>
             </div>
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">{status_badge}{resume_btn}</div>
+            <div class="thread-status-wrap" data-paused="{'true' if paused else 'false'}" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">{status_badge}{resume_btn}</div>
           </div>
-          <div class="thread-msgs">{bubbles or "<div style='color:var(--muted);font-size:13px;'>Sin mensajes todavía.</div>"}</div>
+          <div class="thread-msgs" data-msg-count="{len(msgs)}">{bubbles or "<div style='color:var(--muted);font-size:13px;'>Sin mensajes todavía.</div>"}</div>
           <form method="post" action="/inbox/reply" class="composer">
             <input type="hidden" name="channel" value="{html.escape(ch)}"><input type="hidden" name="user_phone" value="{html.escape(phone)}">
             <input class="input" name="reply_text" maxlength="1500" placeholder="Responder como {html.escape(tenant['user_name'])}..." required>
@@ -1977,14 +2659,12 @@ async def omnichannel_inbox(tenant: dict = Depends(require_permission("inbox.ope
         """
 
         lead_items = "".join(
-            f"<div style='padding:8px 0;border-bottom:1px solid var(--border);'>"
-            f"<div style='color:var(--cyan);font-weight:700;'>{html.escape(l['service_needed'])}</div>"
-            f"<div style='color:var(--muted);margin-top:2px;'>{html.escape(l['project_goal'])}</div></div>"
+            _lead_card_html(l, is_global=False)
             for l in leads_by_phone.get(phone, [])
         ) or "<div style='color:var(--muted);'>Sin ficha calificada aún.</div>"
 
         ctxs_html += f"""
-        <div class="ctx-pane{active_cls}" data-idx="{idx}">
+        <div class="ctx-pane{active_cls}" data-idx="{idx}" data-key="{conv_key}">
           <div class="ctx-box">
             <div class="ctx-title">Perfil de Contacto</div>
             <div style="font-weight:700;font-size:14px;">{html.escape(cname)}</div>
@@ -1992,8 +2672,8 @@ async def omnichannel_inbox(tenant: dict = Depends(require_permission("inbox.ope
             <div style="margin-top:8px;"><span class="badge" style="background:{ch_bg};color:{ch_fg};">{html.escape(ch_label)}</span></div>
             <div style="margin-top:10px;"><button type="button" data-focus-reply="1" class="btn btn-ghost" style="width:100%;font-size:12px;">✍️ Tomar control humano</button></div>
           </div>
-          <div class="ctx-box"><div class="ctx-title">CRM · Leads de este contacto</div>{lead_items}</div>
-          <div class="ctx-box"><div class="ctx-title">Últimos leads globales</div>{recent_leads_global}</div>
+          <div class="ctx-box"><div class="ctx-title">CRM · Leads de este contacto</div><div class="ctx-contact-leads">{lead_items}</div></div>
+          <div class="ctx-box"><div class="ctx-title">Últimos leads globales</div><div class="ctx-global-leads">{recent_leads_global}</div></div>
         </div>
         """
 
@@ -2014,8 +2694,8 @@ async def omnichannel_inbox(tenant: dict = Depends(require_permission("inbox.ope
             </div>
             <div class="conv-scroll">{list_html}</div>
           </div>
-          <div class="ibx-col">{threads_html}</div>
-          <aside class="ibx-col ibx-ctx-col">{ctxs_html}</aside>
+          <div class="ibx-col" id="ibxThreadsCol" data-agent-name="{html.escape(tenant['user_name'], quote=True)}">{threads_html}</div>
+          <aside class="ibx-col ibx-ctx-col" id="ibxCtxCol">{ctxs_html}</aside>
         </div>
         """
         if conversations
@@ -2039,23 +2719,49 @@ async def omnichannel_inbox(tenant: dict = Depends(require_permission("inbox.ope
         else ""
     )
 
+    lead_drawer_html = """
+    <div id="crmLeadBackdrop" class="crm-drawer-backdrop" role="dialog" aria-modal="true" aria-labelledby="crmLeadTitle">
+      <div id="crmLeadDrawer" class="crm-drawer">
+        <div class="crm-drawer-head">
+          <div>
+            <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:var(--cyan);">Ficha CRM Interactiva</div>
+            <h3 id="crmLeadTitle" style="margin:3px 0 2px;font-size:18px;">Detalle de Lead</h3>
+            <div id="crmLeadSub" style="font-size:12px;color:var(--muted);"></div>
+          </div>
+          <button type="button" id="crmLeadClose" class="btn btn-ghost" style="padding:5px 10px;font-size:13px;" aria-label="Cerrar">✕</button>
+        </div>
+        <div id="crmLeadBody" class="crm-drawer-body"></div>
+      </div>
+    </div>
+    """
+
     body = f"""
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;flex-wrap:wrap;gap:10px;">
       <div>
-        <h1 style="margin:0;font-size:23px;">Inbox Omnicanal & CRM</h1>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h1 style="margin:0;font-size:23px;">Inbox Omnicanal & CRM</h1>
+          <span id="wsStatusBadge" class="badge" style="background:rgba(245,158,11,0.16);color:#f59e0b;">○ Conectando...</span>
+        </div>
         <div style="font-size:12.5px;color:var(--muted);">Atención híbrida IA + equipo humano con trazabilidad por agente.</div>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">{sim_btn}<a href="/inbox" class="btn btn-ghost">🔄 Actualizar</a></div>
     </div>
     <div class="kpi-grid">
-      <div class="kpi-card"><div class="kpi-lbl">Conversaciones</div><div class="kpi-val">{len(conversations)}</div></div>
-      <div class="kpi-card"><div class="kpi-lbl">Escaladas a humano</div><div class="kpi-val" style="color:{'#f87171' if escalated_count else 'var(--accent)'};">{escalated_count}</div></div>
-      <div class="kpi-card"><div class="kpi-lbl">Leads Calificados CRM</div><div class="kpi-val" style="color:var(--cyan);">{len(leads)}</div></div>
-      <div class="kpi-card"><div class="kpi-lbl">Agentes IA Activos</div><div class="kpi-val" style="color:var(--accent);">{sum(1 for a in agents if a['is_active'])}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">Conversaciones</div><div class="kpi-val" id="kpiConvs">{len(conversations)}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">Escaladas a humano</div><div class="kpi-val" id="kpiEscalated" style="color:{'#f87171' if escalated_count else 'var(--accent)'};">{escalated_count}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">Leads Calificados CRM</div><div class="kpi-val" id="kpiLeads" style="color:var(--cyan);">{len(leads)}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">Agentes IA Activos</div><div class="kpi-val" id="kpiAgents" style="color:var(--accent);">{sum(1 for a in agents if a['is_active'])}</div></div>
     </div>
-    {sim_box}{inbox_body}{INBOX_JS}
+    {sim_box}{inbox_body}{lead_drawer_html}{INBOX_JS}
     """
-    return _shell(tenant, "inbox", "Inbox Omnicanal", body)
+    return HTMLResponse(
+        content=_shell(tenant, "inbox", "Inbox Omnicanal", body),
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.post("/inbox/simulate")
@@ -2091,11 +2797,23 @@ async def human_reply(
     verify_same_origin(request)
     tenant_id = tenant["tenant_id"]
     clean_reply = reply_text.strip()[:MAX_MESSAGE_CHARS]
+    sender_label = f"🎧 {tenant['user_name']}"
     await save_message(
-        tenant_id, channel, user_phone, "Usuario", f"🎧 {tenant['user_name']}", clean_reply, "human_reply"
+        tenant_id, channel, user_phone, "Usuario", sender_label, clean_reply, "human_reply"
     )
     await set_ai_paused(tenant_id, channel, user_phone, True)
     await send_outbound_message(tenant_id, channel, user_phone, clean_reply)
+    await inbox_hub.publish(
+        tenant_id,
+        "inbox.message",
+        {
+            "channel": channel,
+            "user_phone": user_phone,
+            "sender": sender_label,
+            "content": clean_reply,
+            "ai_paused": True,
+        },
+    )
     return RedirectResponse(url="/inbox", status_code=303)
 
 
@@ -2109,11 +2827,774 @@ async def resume_ai(
     verify_same_origin(request)
     tenant_id = tenant["tenant_id"]
     await set_ai_paused(tenant_id, channel, user_phone, False)
+    sys_msg = f"Control devuelto a la IA por {tenant['user_name']}."
     await save_message(
         tenant_id, channel, user_phone, "Usuario", "⚙️ Sistema",
-        f"Control devuelto a la IA por {tenant['user_name']}.", "system",
+        sys_msg, "system",
+    )
+    await inbox_hub.publish(
+        tenant_id,
+        "inbox.ai_status",
+        {"channel": channel, "user_phone": user_phone, "ai_paused": False, "content": sys_msg},
     )
     return RedirectResponse(url="/inbox", status_code=303)
+
+
+# --- Dedicated CRM & Pipeline (/crm) ---
+CRM_PIPELINE_JS = """
+<script>
+  (function() {
+    var STATUSES = ["Nuevo", "Calificado", "En Seguimiento", "Propuesta Enviada", "Ganado", "Perdido"];
+    var STATUS_META = {
+      "Nuevo": ["#38bdf8", "rgba(56,189,248,0.16)"],
+      "Calificado": ["#a5b4fc", "rgba(99,102,241,0.18)"],
+      "En Seguimiento": ["#f59e0b", "rgba(245,158,11,0.18)"],
+      "Propuesta Enviada": ["#c084fc", "rgba(192,132,252,0.18)"],
+      "Ganado": ["#10b981", "rgba(16,185,129,0.18)"],
+      "Perdido": ["#f87171", "rgba(239,68,68,0.18)"]
+    };
+    var CHANNEL_BADGES_JS = {
+      whatsapp: ["🟢 WA", "#065f46", "#a7f3d0"],
+      messenger: ["🔵 FB", "#1e3a8a", "#bfdbfe"],
+      instagram: ["🟣 IG", "#701a75", "#f5d0fe"],
+      web_widget: ["🌐 Web", "#0f766e", "#99f6e4"],
+      email_agent: ["✉️ Email", "#3730a3", "#c7d2fe"],
+      sms: ["📲 SMS", "#4c1d95", "#ddd6fe"],
+      meta_lead_ads: ["🎯 Meta Ads", "#831843", "#fbcfe8"],
+      google_ads: ["🔍 Google Ads", "#1e40af", "#bfdbfe"],
+      web_form: ["📝 Form", "#155e75", "#a5f3fc"],
+      shopify: ["🛍️ Shopify", "#064e3b", "#6ee7b7"]
+    };
+
+    function esc(s) {
+      return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    var state = {
+      view: "kanban",
+      items: [],
+      team: [],
+      draggingId: null,
+      currentLeadId: null
+    };
+    try {
+      var savedView = localStorage.getItem("crm_pipeline_view");
+      if (savedView === "table" || savedView === "kanban") state.view = savedView;
+    } catch (e) {}
+
+    var qInp = document.getElementById("crmSearch");
+    var chSel = document.getElementById("crmFilterChannel");
+    var stSel = document.getElementById("crmFilterStatus");
+    var hmSel = document.getElementById("crmFilterHandler");
+    var asgSel = document.getElementById("crmFilterAssignee");
+    var clearBtn = document.getElementById("crmClearFilters");
+    var kanbanWrap = document.getElementById("crmKanbanWrap");
+    var tableWrap = document.getElementById("crmTableWrap");
+    var tableBody = document.getElementById("crmTableBody");
+    var btnKanban = document.getElementById("btnViewKanban");
+    var btnTable = document.getElementById("btnViewTable");
+    var exportLink = document.getElementById("crmExportCsvBtn");
+    var wsBadge = document.getElementById("crmWsBadge");
+
+    var drawerBackdrop = document.getElementById("crmLeadBackdrop");
+    var drawerBody = document.getElementById("crmLeadBody");
+    var drawerTitle = document.getElementById("crmLeadTitle");
+    var drawerSub = document.getElementById("crmLeadSub");
+    var drawerClose = document.getElementById("crmLeadClose");
+
+    var modalBackdrop = document.getElementById("crmNewModalBackdrop");
+    var openNewBtn = document.getElementById("crmNewLeadBtn");
+    var closeNewBtn = document.getElementById("crmNewModalClose");
+    var newForm = document.getElementById("crmNewLeadForm");
+    var newFeedback = document.getElementById("crmNewLeadFeedback");
+
+    function setView(v) {
+      state.view = v;
+      try { localStorage.setItem("crm_pipeline_view", v); } catch (e) {}
+      if (btnKanban) btnKanban.classList.toggle("active", v === "kanban");
+      if (btnTable) btnTable.classList.toggle("active", v === "table");
+      if (kanbanWrap) kanbanWrap.style.display = v === "kanban" ? "block" : "none";
+      if (tableWrap) tableWrap.style.display = v === "table" ? "block" : "none";
+    }
+    if (btnKanban) btnKanban.addEventListener("click", function() { setView("kanban"); });
+    if (btnTable) btnTable.addEventListener("click", function() { setView("table"); });
+    setView(state.view);
+
+    function currentFilterParams() {
+      var p = new URLSearchParams();
+      if (qInp && qInp.value.trim()) p.set("q", qInp.value.trim());
+      if (chSel && chSel.value && chSel.value !== "all") p.set("channel", chSel.value);
+      if (stSel && stSel.value && stSel.value !== "all") p.set("status", stSel.value);
+      if (hmSel && hmSel.value && hmSel.value !== "all") p.set("handler_mode", hmSel.value);
+      if (asgSel && asgSel.value && asgSel.value !== "all") p.set("assigned", asgSel.value);
+      return p;
+    }
+
+    function updateExportHref() {
+      if (!exportLink) return;
+      var qs = currentFilterParams().toString();
+      exportLink.setAttribute("href", "/api/v1/leads/export.csv" + (qs ? ("?" + qs) : ""));
+    }
+
+    function handlerMeta(l) {
+      var m = l.handler_mode || "ai";
+      if (m === "human") return ["lead-pill-human", "👤 Humano", l.handler_name || ""];
+      if (m === "escalated") return ["lead-pill-escalated", "🚨 Escalado", l.handler_name || ""];
+      return ["lead-pill-ai", "🤖 IA", l.handler_name || ""];
+    }
+
+    function renderKpis(stats) {
+      if (!stats) return;
+      var map = {
+        kpiCrmTotal: stats.total || 0,
+        kpiCrmCalificado: stats.calificado || 0,
+        kpiCrmSeguimiento: stats.en_seguimiento || 0,
+        kpiCrmPropuesta: stats.propuesta_enviada || 0,
+        kpiCrmGanado: stats.ganado || 0,
+        kpiCrmConvRate: (stats.conversion_rate != null ? stats.conversion_rate : 0) + "%"
+      };
+      Object.keys(map).forEach(function(id) {
+        var el = document.getElementById(id);
+        if (el) el.textContent = String(map[id]);
+      });
+    }
+
+    function moveLeadStage(leadId, newStatus) {
+      var target = state.items.find(function(x) { return Number(x.id) === Number(leadId); });
+      if (target && target.status === newStatus) return;
+      fetch("/api/v1/leads/" + encodeURIComponent(leadId), {
+        method: "PATCH",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: newStatus })
+      })
+        .then(function(r) { return r.ok ? r.json() : Promise.reject(); })
+        .then(function() {
+          fetchLeads();
+          if (state.currentLeadId && Number(state.currentLeadId) === Number(leadId)) {
+            loadLeadDetail(leadId, false);
+          }
+        })
+        .catch(function() {});
+    }
+
+    function renderKanban(items) {
+      var byStatus = {};
+      STATUSES.forEach(function(st) { byStatus[st] = []; });
+      items.forEach(function(l) {
+        var st = STATUSES.indexOf(l.status) !== -1 ? l.status : "Nuevo";
+        byStatus[st].push(l);
+      });
+
+      STATUSES.forEach(function(st) {
+        var col = document.querySelector('.kanban-col[data-status="' + CSS.escape(st) + '"]');
+        if (!col) return;
+        var cnt = col.querySelector(".kanban-count");
+        var body = col.querySelector(".kanban-col-body");
+        var list = byStatus[st] || [];
+        if (cnt) cnt.textContent = String(list.length);
+        if (!body) return;
+
+        if (!list.length) {
+          body.innerHTML = "<div style='color:var(--muted);font-size:11.5px;text-align:center;padding:18px 8px;opacity:0.7;'>Arrastra un lead aquí</div>";
+          return;
+        }
+
+        body.innerHTML = list.map(function(l) {
+          var chInfo = CHANNEL_BADGES_JS[l.channel] || [l.channel || "canal", "#334155", "#f8fafc"];
+          var hm = handlerMeta(l);
+          var funnelChip = l.funnel
+            ? '<span class="lead-pill" style="background:rgba(99,102,241,0.16);color:#c7d2fe;">🚀 Paso ' + esc(l.funnel.current_step) + '</span>'
+            : "";
+          var asgChip = l.assigned_user_name
+            ? '<span style="font-size:11px;color:var(--muted);">👤 ' + esc(l.assigned_user_name) + '</span>'
+            : "";
+          var opts = STATUSES.map(function(s) {
+            return '<option value="' + esc(s) + '"' + (s === st ? " selected" : "") + '>Mover → ' + esc(s) + '</option>';
+          }).join("");
+
+          return '<div class="kanban-card" draggable="true" data-lead-id="' + esc(l.id) + '" data-status="' + esc(st) + '">' +
+            '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px;">' +
+              '<strong style="font-size:13px;line-height:1.25;">' + esc(l.client_name) + '</strong>' +
+              '<span class="badge" style="background:' + chInfo[1] + ';color:' + chInfo[2] + ';padding:2px 6px;font-size:10px;flex-shrink:0;">' + esc(chInfo[0]) + '</span>' +
+            '</div>' +
+            '<div style="font-size:11px;color:var(--muted);margin-top:2px;">' + esc(l.user_phone) + '</div>' +
+            '<div style="font-size:12px;color:var(--cyan);font-weight:600;margin-top:6px;">' + esc(l.service_needed) + '</div>' +
+            '<div class="lead-meta-row">' +
+              '<span class="lead-pill ' + hm[0] + '">' + esc(hm[1]) + (hm[2] ? (' · ' + esc(hm[2].slice(0, 18))) : '') + '</span>' +
+              funnelChip +
+            '</div>' +
+            (asgChip ? ('<div style="margin-top:5px;">' + asgChip + '</div>') : '') +
+            '<select class="kanban-quick-sel" data-quick-move="' + esc(l.id) + '" aria-label="Mover etapa">' + opts + '</select>' +
+          '</div>';
+        }).join("");
+      });
+    }
+
+    function renderTable(items) {
+      if (!tableBody) return;
+      if (!items.length) {
+        tableBody.innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:28px;">No se encontraron leads con estos filtros.</td></tr>';
+        return;
+      }
+      tableBody.innerHTML = items.map(function(l) {
+        var chInfo = CHANNEL_BADGES_JS[l.channel] || [l.channel || "canal", "#334155", "#f8fafc"];
+        var hm = handlerMeta(l);
+        var st = l.status || "Nuevo";
+        var sm = STATUS_META[st] || ["#a5b4fc", "rgba(99,102,241,0.18)"];
+        var funnelTxt = l.funnel
+          ? ('🚀 ' + esc(l.funnel.funnel_name) + ' <span style="color:var(--muted);font-size:11px;">(Paso ' + esc(l.funnel.current_step) + ')</span>')
+          : '<span style="color:var(--muted);">—</span>';
+        return '<tr class="crm-table-row" data-lead-id="' + esc(l.id) + '">' +
+          '<td><strong>' + esc(l.client_name) + '</strong></td>' +
+          '<td style="font-size:12px;color:var(--muted);">' + esc(l.user_phone) + '</td>' +
+          '<td><span class="badge" style="background:' + chInfo[1] + ';color:' + chInfo[2] + ';font-size:10.5px;">' + esc(chInfo[0]) + '</span></td>' +
+          '<td style="color:var(--cyan);font-weight:600;font-size:12.5px;">' + esc(l.service_needed) + '</td>' +
+          '<td><span class="badge" style="background:' + sm[1] + ';color:' + sm[0] + ';">' + esc(st) + '</span></td>' +
+          '<td><span class="lead-pill ' + hm[0] + '">' + esc(hm[1]) + (hm[2] ? (' · ' + esc(hm[2])) : '') + '</span></td>' +
+          '<td style="font-size:12px;">' + esc(l.assigned_user_name || "Sin asignar") + '</td>' +
+          '<td style="font-size:12px;">' + funnelTxt + '</td>' +
+          '<td style="font-size:11.5px;color:var(--muted);white-space:nowrap;">' + esc(l.created_at || "") + '</td>' +
+        '</tr>';
+      }).join("");
+    }
+
+    var fetchTimer = null;
+    function fetchLeads() {
+      updateExportHref();
+      var qs = currentFilterParams().toString();
+      fetch("/api/v1/leads" + (qs ? ("?" + qs) : ""), { cache: "no-store", credentials: "same-origin" })
+        .then(function(r) { return r.ok ? r.json() : null; })
+        .then(function(data) {
+          if (!data) return;
+          state.items = data.items || [];
+          state.team = data.team || [];
+          renderKpis(data.stats);
+          renderKanban(state.items);
+          renderTable(state.items);
+        })
+        .catch(function() {});
+    }
+
+    function scheduleFetch(ms) {
+      if (fetchTimer) clearTimeout(fetchTimer);
+      fetchTimer = setTimeout(fetchLeads, ms || 120);
+    }
+
+    if (qInp) qInp.addEventListener("input", function() { scheduleFetch(180); });
+    [chSel, stSel, hmSel, asgSel].forEach(function(el) {
+      if (el) el.addEventListener("change", function() { scheduleFetch(50); });
+    });
+    if (clearBtn) {
+      clearBtn.addEventListener("click", function() {
+        if (qInp) qInp.value = "";
+        if (chSel) chSel.value = "all";
+        if (stSel) stSel.value = "all";
+        if (hmSel) hmSel.value = "all";
+        if (asgSel) asgSel.value = "all";
+        fetchLeads();
+      });
+    }
+
+    // Drag & Drop en columnas Kanban
+    document.addEventListener("dragstart", function(ev) {
+      var card = ev.target && ev.target.closest ? ev.target.closest(".kanban-card") : null;
+      if (!card) return;
+      state.draggingId = card.getAttribute("data-lead-id");
+      card.classList.add("dragging");
+      try { ev.dataTransfer.setData("text/plain", state.draggingId || ""); } catch (e) {}
+    });
+    document.addEventListener("dragend", function(ev) {
+      var card = ev.target && ev.target.closest ? ev.target.closest(".kanban-card") : null;
+      if (card) card.classList.remove("dragging");
+      document.querySelectorAll(".kanban-col.drag-over").forEach(function(c) { c.classList.remove("drag-over"); });
+      state.draggingId = null;
+    });
+    document.querySelectorAll(".kanban-col").forEach(function(col) {
+      col.addEventListener("dragover", function(ev) {
+        ev.preventDefault();
+        col.classList.add("drag-over");
+      });
+      col.addEventListener("dragleave", function(ev) {
+        if (!col.contains(ev.relatedTarget)) col.classList.remove("drag-over");
+      });
+      col.addEventListener("drop", function(ev) {
+        ev.preventDefault();
+        col.classList.remove("drag-over");
+        var lid = state.draggingId || (ev.dataTransfer ? ev.dataTransfer.getData("text/plain") : "");
+        var targetStatus = col.getAttribute("data-status");
+        if (lid && targetStatus) moveLeadStage(lid, targetStatus);
+      });
+    });
+
+    // Quick stage dropdown dentro de la tarjeta Kanban
+    document.addEventListener("change", function(ev) {
+      var sel = ev.target;
+      if (sel && sel.hasAttribute && sel.hasAttribute("data-quick-move")) {
+        ev.stopPropagation();
+        moveLeadStage(sel.getAttribute("data-quick-move"), sel.value);
+      }
+    });
+    document.addEventListener("click", function(ev) {
+      if (ev.target && ev.target.hasAttribute && ev.target.hasAttribute("data-quick-move")) {
+        ev.stopPropagation();
+        return;
+      }
+      var card = ev.target && ev.target.closest ? ev.target.closest(".kanban-card, .crm-table-row") : null;
+      if (!card) return;
+      var lid = card.getAttribute("data-lead-id");
+      if (lid) loadLeadDetail(lid, true);
+    });
+
+    // Drawer lateral detallado (reutiliza /api/v1/leads/{id} + /api/v1/inbox/takeover|resume)
+    function closeDrawer() {
+      if (drawerBackdrop) drawerBackdrop.classList.remove("open");
+      state.currentLeadId = null;
+    }
+    if (drawerClose) drawerClose.addEventListener("click", closeDrawer);
+    if (drawerBackdrop) {
+      drawerBackdrop.addEventListener("click", function(ev) {
+        if (ev.target === drawerBackdrop) closeDrawer();
+      });
+    }
+
+    function renderDrawer(payload) {
+      var l = payload.lead || {};
+      var team = payload.team || [];
+      var statuses = payload.statuses || STATUSES;
+      var chInfo = CHANNEL_BADGES_JS[l.channel] || [l.channel || "canal", "#334155", "#f8fafc"];
+      var hMode = l.handler_mode || "ai";
+      var hClass = hMode === "human" ? "lead-pill-human" : (hMode === "escalated" ? "lead-pill-escalated" : "lead-pill-ai");
+      var convCh = l.conv_channel || l.channel || "whatsapp";
+      var convPhone = l.conv_user_phone || l.user_phone || "";
+      var inboxHref = "/inbox?chat=" + encodeURIComponent(convCh + "::" + convPhone);
+
+      if (drawerTitle) drawerTitle.textContent = l.client_name || "Detalle de Lead";
+      if (drawerSub) drawerSub.textContent = (l.user_phone || "") + " · Creado: " + (l.created_at || "—");
+
+      var funnelHtml = "<div style='font-size:12.5px;color:var(--muted);'>No inscrito en ningún Embudo de Venta IA.</div>";
+      if (l.funnel) {
+        var f = l.funnel;
+        funnelHtml =
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+            '<strong style="font-size:13px;">🚀 ' + esc(f.funnel_name) + '</strong>' +
+            '<span class="badge" style="background:rgba(99,102,241,0.18);color:#a5b4fc;">' + esc(f.status) + ' · Paso ' + esc(f.current_step) + '</span>' +
+          '</div>' +
+          '<div style="font-size:12px;color:var(--muted);margin-top:6px;">' + esc(f.last_log || "En cola de ejecución") + '</div>';
+      }
+
+      var statusOpts = statuses.map(function(s) {
+        return '<option value="' + esc(s) + '"' + (s === l.status ? " selected" : "") + '>' + esc(s) + '</option>';
+      }).join("");
+      var teamOpts = '<option value="">— Sin asignar —</option>' + team.map(function(m) {
+        var sel = (l.assigned_user_id && Number(l.assigned_user_id) === Number(m.id)) ? " selected" : "";
+        return '<option value="' + esc(m.id) + '"' + sel + '>' + esc(m.full_name) + ' (' + esc(m.role) + ')</option>';
+      }).join("");
+
+      var toggleBtnLabel = l.ai_paused ? "▶ Devolver a IA" : "✍️ Tomar control humano";
+      var toggleBtnCls = l.ai_paused ? "btn btn-primary" : "btn btn-ghost";
+      var toggleAction = l.ai_paused ? "resume" : "takeover";
+
+      drawerBody.innerHTML =
+        '<div class="crm-sec">' +
+          '<div class="crm-sec-lbl">Atención en tiempo real</div>' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
+            '<span class="lead-pill ' + hClass + '" style="font-size:12px;padding:5px 11px;">' + esc(l.handler_badge || "🤖 Atendido por IA") + '</span>' +
+            '<span class="badge" style="background:' + chInfo[1] + ';color:' + chInfo[2] + ';">' + esc(chInfo[0]) + '</span>' +
+          '</div>' +
+          '<div style="font-size:13px;margin-top:8px;">Responsable actual: <strong>' + esc(l.handler_name || "Sin asignar") + '</strong></div>' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">' +
+            '<a href="' + inboxHref + '" class="btn btn-emerald" style="flex:1;font-size:12px;">💬 Ir a la conversación en /inbox</a>' +
+            '<button type="button" id="crmDrawerToggleAi" data-action="' + toggleAction + '" class="' + toggleBtnCls + '" style="flex:1;font-size:12px;">' + toggleBtnLabel + '</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="crm-sec">' +
+          '<div class="crm-sec-lbl">Detalle comercial del Lead</div>' +
+          '<div style="font-size:12.5px;display:grid;gap:6px;">' +
+            '<div><span style="color:var(--muted);">Servicio de interés:</span> <strong style="color:var(--cyan);">' + esc(l.service_needed || "—") + '</strong></div>' +
+            '<div><span style="color:var(--muted);">Resumen / Objetivo:</span><div style="margin-top:3px;">' + esc(l.project_goal || "Sin resumen.") + '</div></div>' +
+            '<div><span style="color:var(--muted);">Contacto:</span> ' + esc(l.user_phone || "—") + ' · <span style="color:var(--muted);">Fecha:</span> ' + esc(l.created_at || "—") + '</div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="crm-sec"><div class="crm-sec-lbl">Embudo de Venta IA</div>' + funnelHtml + '</div>' +
+        '<form id="crmDrawerForm" class="crm-sec" style="display:flex;flex-direction:column;gap:10px;">' +
+          '<div class="crm-sec-lbl">Gestión CRM</div>' +
+          '<div><label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Estado del Lead</label>' +
+            '<select id="crmDStatus" class="select">' + statusOpts + '</select></div>' +
+          '<div><label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Asesor asignado</label>' +
+            '<select id="crmDAssignee" class="select">' + teamOpts + '</select></div>' +
+          '<div><label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Notas internas</label>' +
+            '<textarea id="crmDNotes" class="textarea" rows="3" maxlength="2000">' + esc(l.notes || "") + '</textarea></div>' +
+          '<div id="crmDFb" style="font-size:12px;min-height:18px;"></div>' +
+          '<button type="submit" class="btn btn-primary" style="width:100%;">💾 Guardar ficha CRM</button>' +
+        '</form>';
+
+      var togBtn = document.getElementById("crmDrawerToggleAi");
+      if (togBtn) {
+        togBtn.addEventListener("click", function() {
+          var act = togBtn.getAttribute("data-action");
+          var ep = act === "resume" ? "/api/v1/inbox/resume" : "/api/v1/inbox/takeover";
+          togBtn.disabled = true;
+          fetch(ep, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ channel: convCh, user_phone: convPhone })
+          })
+            .then(function(r) { return r.ok ? r.json() : Promise.reject(); })
+            .then(function() { loadLeadDetail(l.id, false); scheduleFetch(100); })
+            .catch(function() { togBtn.disabled = false; });
+        });
+      }
+
+      var dForm = document.getElementById("crmDrawerForm");
+      if (dForm) {
+        dForm.addEventListener("submit", function(ev) {
+          ev.preventDefault();
+          var fb = document.getElementById("crmDFb");
+          var rawUid = document.getElementById("crmDAssignee").value;
+          if (fb) { fb.style.color = "var(--muted)"; fb.textContent = "Guardando..."; }
+          fetch("/api/v1/leads/" + encodeURIComponent(l.id), {
+            method: "PATCH",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              status: document.getElementById("crmDStatus").value,
+              notes: document.getElementById("crmDNotes").value,
+              assigned_user_id: rawUid ? Number(rawUid) : null
+            })
+          })
+            .then(function(r) { return r.ok ? r.json() : Promise.reject(); })
+            .then(function() {
+              if (fb) { fb.style.color = "#10b981"; fb.textContent = "✅ Ficha CRM actualizada."; }
+              scheduleFetch(80);
+            })
+            .catch(function() {
+              if (fb) { fb.style.color = "#f87171"; fb.textContent = "⚠️ Error al guardar."; }
+            });
+        });
+      }
+    }
+
+    function loadLeadDetail(leadId, openNow) {
+      state.currentLeadId = leadId;
+      if (openNow && drawerBackdrop) {
+        drawerBackdrop.classList.add("open");
+        if (drawerBody) drawerBody.innerHTML = "<div style='color:var(--muted);font-size:13px;padding:12px;'>Cargando ficha del lead...</div>";
+      }
+      fetch("/api/v1/leads/" + encodeURIComponent(leadId), { cache: "no-store", credentials: "same-origin" })
+        .then(function(r) { return r.ok ? r.json() : Promise.reject(); })
+        .then(renderDrawer)
+        .catch(function() {
+          if (drawerBody) drawerBody.innerHTML = "<div style='color:#f87171;font-size:13px;'>No se pudo cargar este lead.</div>";
+        });
+    }
+
+    // Modal + Nuevo Lead manual
+    function closeNewModal() {
+      if (modalBackdrop) modalBackdrop.classList.remove("open");
+    }
+    if (openNewBtn) {
+      openNewBtn.addEventListener("click", function() {
+        if (newFeedback) newFeedback.textContent = "";
+        if (modalBackdrop) modalBackdrop.classList.add("open");
+      });
+    }
+    if (closeNewBtn) closeNewBtn.addEventListener("click", closeNewModal);
+    if (modalBackdrop) {
+      modalBackdrop.addEventListener("click", function(ev) {
+        if (ev.target === modalBackdrop) closeNewModal();
+      });
+    }
+    document.addEventListener("keydown", function(ev) {
+      if (ev.key === "Escape") { closeDrawer(); closeNewModal(); }
+    });
+
+    if (newForm) {
+      newForm.addEventListener("submit", function(ev) {
+        ev.preventDefault();
+        var rawUid = document.getElementById("newLeadAssignee").value;
+        var payload = {
+          client_name: document.getElementById("newLeadName").value.trim(),
+          user_phone: document.getElementById("newLeadPhone").value.trim(),
+          channel: document.getElementById("newLeadChannel").value,
+          service_needed: document.getElementById("newLeadService").value.trim(),
+          project_goal: document.getElementById("newLeadGoal").value.trim(),
+          status: document.getElementById("newLeadStatus").value,
+          notes: document.getElementById("newLeadNotes").value.trim(),
+          assigned_user_id: rawUid ? Number(rawUid) : null
+        };
+        if (newFeedback) { newFeedback.style.color = "var(--muted)"; newFeedback.textContent = "Creando lead..."; }
+        fetch("/api/v1/leads", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        })
+          .then(function(r) { return r.ok ? r.json() : Promise.reject(); })
+          .then(function() {
+            newForm.reset();
+            closeNewModal();
+            fetchLeads();
+          })
+          .catch(function() {
+            if (newFeedback) { newFeedback.style.color = "#f87171"; newFeedback.textContent = "⚠️ Verifica los campos obligatorios."; }
+          });
+      });
+    }
+
+    // WebSocket en tiempo real (escucha inbox.lead_updated, inbox.ai_status, inbox.message)
+    var ws = null;
+    var pingTimer = null;
+    var reconnectDelay = 1500;
+
+    function setWsBadge(ok) {
+      if (!wsBadge) return;
+      if (ok) {
+        wsBadge.textContent = "● En vivo";
+        wsBadge.style.background = "rgba(16,185,129,0.16)";
+        wsBadge.style.color = "#10b981";
+      } else {
+        wsBadge.textContent = "○ Sincronizando...";
+        wsBadge.style.background = "rgba(245,158,11,0.16)";
+        wsBadge.style.color = "#f59e0b";
+      }
+    }
+
+    function connectWs() {
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+      var proto = window.location.protocol === "https:" ? "wss://" : "ws://";
+      try { ws = new WebSocket(proto + window.location.host + "/ws/inbox"); } catch (e) { setWsBadge(false); return; }
+      ws.onopen = function() {
+        reconnectDelay = 1500;
+        setWsBadge(true);
+        if (pingTimer) clearInterval(pingTimer);
+        pingTimer = setInterval(function() {
+          if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send("ping"); } catch (e) {} }
+        }, 25000);
+      };
+      ws.onmessage = function(ev) {
+        try {
+          var msg = JSON.parse(ev.data || "{}");
+          if (msg.type === "ping") {
+            if (ws && ws.readyState === WebSocket.OPEN) ws.send("ping");
+            return;
+          }
+          if (msg.type === "inbox.lead_updated" || msg.type === "inbox.ai_status" || msg.type === "inbox.message") {
+            scheduleFetch(120);
+            if (state.currentLeadId && drawerBackdrop && drawerBackdrop.classList.contains("open")) {
+              loadLeadDetail(state.currentLeadId, false);
+            }
+          }
+        } catch (e) {}
+      };
+      ws.onclose = function() {
+        setWsBadge(false);
+        if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+        var wait = reconnectDelay;
+        reconnectDelay = Math.min(reconnectDelay * 1.7, 15000);
+        setTimeout(connectWs, wait);
+      };
+      ws.onerror = function() { try { ws.close(); } catch (e) {} };
+    }
+
+    fetchLeads();
+    connectWs();
+  })();
+</script>
+"""
+
+
+@app.get("/crm", response_class=HTMLResponse)
+async def crm_pipeline_page(tenant: dict = Depends(require_permission("inbox.operate"))):
+    tid = tenant["tenant_id"]
+    leads = await list_crm_leads(tid)
+    team = [m for m in await list_tenant_users(tid) if m.get("is_active", True)]
+    can_export = has_permission(tenant["user_role"], "reports.export_csv")
+
+    counts = {st: 0 for st in LEAD_STATUSES}
+    for l in leads:
+        st = l.get("status") or "Nuevo"
+        counts[st if st in counts else "Nuevo"] += 1
+    total = len(leads)
+    won = counts["Ganado"]
+    conv_rate = round((won / total) * 100.0, 1) if total > 0 else 0.0
+
+    col_colors = {
+        "Nuevo": ("#38bdf8", "rgba(56,189,248,0.16)"),
+        "Calificado": ("#a5b4fc", "rgba(99,102,241,0.18)"),
+        "En Seguimiento": ("#f59e0b", "rgba(245,158,11,0.18)"),
+        "Propuesta Enviada": ("#c084fc", "rgba(192,132,252,0.18)"),
+        "Ganado": ("#10b981", "rgba(16,185,129,0.18)"),
+        "Perdido": ("#f87171", "rgba(239,68,68,0.18)"),
+    }
+    kanban_cols_html = "".join(
+        f"""
+        <div class="kanban-col" data-status="{html.escape(st, quote=True)}">
+          <div class="kanban-col-head">
+            <strong style="font-size:12.5px;color:{col_colors[st][0]};">{html.escape(st)}</strong>
+            <span class="badge kanban-count" style="background:{col_colors[st][1]};color:{col_colors[st][0]};">{counts[st]}</span>
+          </div>
+          <div class="kanban-col-body"></div>
+        </div>
+        """
+        for st in LEAD_STATUSES
+    )
+
+    team_filter_opts = "".join(
+        f'<option value="{m["id"]}">{html.escape(m.get("full_name") or m["email"].split("@")[0].title())}</option>'
+        for m in team
+    )
+    status_opts = "".join(f'<option value="{html.escape(st)}">{html.escape(st)}</option>' for st in LEAD_STATUSES)
+    export_btn = (
+        '<a id="crmExportCsvBtn" href="/api/v1/leads/export.csv" class="btn btn-ghost">📥 Exportar CSV</a>'
+        if can_export
+        else ""
+    )
+
+    body = f"""
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:12px;">
+      <div>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h1 style="margin:0;font-size:24px;">📊 CRM & Pipeline</h1>
+          <span id="crmWsBadge" class="badge" style="background:rgba(245,158,11,0.16);color:#f59e0b;">○ Conectando...</span>
+        </div>
+        <div style="font-size:12.5px;color:var(--muted);">Gestiona tu embudo comercial en Kanban o Tabla con estado en vivo de atención IA vs. Humano.</div>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <div class="view-switch" role="tablist" aria-label="Modo de vista">
+          <button type="button" id="btnViewKanban" class="view-btn active">📋 Kanban</button>
+          <button type="button" id="btnViewTable" class="view-btn">📑 Tabla</button>
+        </div>
+        <button type="button" id="crmNewLeadBtn" class="btn btn-emerald">+ Nuevo Lead</button>
+        {export_btn}
+      </div>
+    </div>
+
+    <div class="kpi-grid-6">
+      <div class="kpi-card"><div class="kpi-lbl">Total de leads</div><div class="kpi-val" id="kpiCrmTotal">{total}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">Calificados</div><div class="kpi-val" id="kpiCrmCalificado" style="color:#a5b4fc;">{counts['Calificado']}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">En Seguimiento</div><div class="kpi-val" id="kpiCrmSeguimiento" style="color:#f59e0b;">{counts['En Seguimiento']}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">Propuesta Enviada</div><div class="kpi-val" id="kpiCrmPropuesta" style="color:#c084fc;">{counts['Propuesta Enviada']}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">Ganados</div><div class="kpi-val" id="kpiCrmGanado" style="color:var(--accent);">{won}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">Tasa conversión</div><div class="kpi-val" id="kpiCrmConvRate" style="color:var(--cyan);">{conv_rate}%</div></div>
+    </div>
+
+    <div class="card" style="padding:14px 16px;margin-bottom:16px;">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <input class="input" id="crmSearch" placeholder="Buscar por nombre, teléfono, interés o notas..." style="flex:2;min-width:210px;padding:8px 11px;font-size:13px;">
+        <select id="crmFilterChannel" class="select" style="width:145px;padding:8px 10px;font-size:12.5px;">
+          <option value="all">Canal: Todos</option>
+          <option value="whatsapp">🟢 WhatsApp</option>
+          <option value="instagram">🟣 Instagram</option>
+          <option value="messenger">🔵 Messenger</option>
+          <option value="sms">📲 SMS</option>
+          <option value="web_widget">🌐 Web Chat</option>
+          <option value="shopify">🛍️ Shopify</option>
+          <option value="meta_lead_ads">🎯 Meta Ads</option>
+          <option value="google_ads">🔍 Google Ads</option>
+          <option value="web_form">📝 Form Web</option>
+        </select>
+        <select id="crmFilterStatus" class="select" style="width:165px;padding:8px 10px;font-size:12.5px;">
+          <option value="all">Estado: Todos</option>
+          {status_opts}
+        </select>
+        <select id="crmFilterHandler" class="select" style="width:165px;padding:8px 10px;font-size:12.5px;">
+          <option value="all">Atención: Todas</option>
+          <option value="ai">🤖 Atendido por IA</option>
+          <option value="escalated">🚨 Escalado</option>
+          <option value="human">👤 Atendido por Humano</option>
+        </select>
+        <select id="crmFilterAssignee" class="select" style="width:165px;padding:8px 10px;font-size:12.5px;">
+          <option value="all">Asesor: Todos</option>
+          <option value="unassigned">Sin asignar</option>
+          {team_filter_opts}
+        </select>
+        <button type="button" id="crmClearFilters" class="btn btn-ghost" style="padding:8px 12px;font-size:12px;">Limpiar</button>
+      </div>
+    </div>
+
+    <div id="crmKanbanWrap">
+      <div class="kanban-board">{kanban_cols_html}</div>
+    </div>
+
+    <div id="crmTableWrap" class="card" style="display:none;padding:0;overflow:hidden;">
+      <div class="table-wrap" style="border:none;">
+        <table class="clean">
+          <thead>
+            <tr>
+              <th>Nombre</th><th>Teléfono</th><th>Canal</th><th>Servicio de interés</th>
+              <th>Estado</th><th>Atención</th><th>Asesor</th><th>Embudo activo</th><th>Fecha</th>
+            </tr>
+          </thead>
+          <tbody id="crmTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="crmLeadBackdrop" class="crm-drawer-backdrop" role="dialog" aria-modal="true" aria-labelledby="crmLeadTitle">
+      <div id="crmLeadDrawer" class="crm-drawer">
+        <div class="crm-drawer-head">
+          <div>
+            <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:var(--cyan);">Ficha CRM Interactiva</div>
+            <h3 id="crmLeadTitle" style="margin:3px 0 2px;font-size:18px;">Detalle de Lead</h3>
+            <div id="crmLeadSub" style="font-size:12px;color:var(--muted);"></div>
+          </div>
+          <button type="button" id="crmLeadClose" class="btn btn-ghost" style="padding:5px 10px;font-size:13px;" aria-label="Cerrar">✕</button>
+        </div>
+        <div id="crmLeadBody" class="crm-drawer-body"></div>
+      </div>
+    </div>
+
+    <div id="crmNewModalBackdrop" class="crm-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="crmNewModalTitle">
+      <div class="crm-modal">
+        <div class="crm-modal-head">
+          <strong id="crmNewModalTitle" style="font-size:15px;">➕ Nuevo Lead Manual</strong>
+          <button type="button" id="crmNewModalClose" class="btn btn-ghost" style="padding:4px 9px;font-size:12px;">✕</button>
+        </div>
+        <form id="crmNewLeadForm" class="crm-modal-body">
+          <div style="display:flex;gap:10px;flex-wrap:wrap;">
+            <input class="input" id="newLeadName" placeholder="Nombre del cliente *" required maxlength="80" style="flex:1;min-width:190px;">
+            <input class="input" id="newLeadPhone" placeholder="Teléfono / WhatsApp *" required maxlength="40" style="flex:1;min-width:170px;">
+          </div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;">
+            <select id="newLeadChannel" class="select" style="flex:1;min-width:150px;">
+              <option value="whatsapp">🟢 WhatsApp</option>
+              <option value="instagram">🟣 Instagram</option>
+              <option value="messenger">🔵 Messenger</option>
+              <option value="sms">📲 SMS</option>
+              <option value="web_widget">🌐 Web Chat</option>
+              <option value="web_form">📝 Formulario Web</option>
+            </select>
+            <select id="newLeadStatus" class="select" style="flex:1;min-width:150px;">{status_opts}</select>
+          </div>
+          <input class="input" id="newLeadService" placeholder="Servicio de interés (ej. Tienda Shopify + Meta Ads) *" required maxlength="120">
+          <input class="input" id="newLeadGoal" placeholder="Resumen / objetivo comercial" maxlength="500">
+          <select id="newLeadAssignee" class="select">
+            <option value="">Asignar asesor (opcional)</option>
+            {team_filter_opts}
+          </select>
+          <textarea class="textarea" id="newLeadNotes" rows="2" maxlength="2000" placeholder="Notas internas iniciales..."></textarea>
+          <div id="crmNewLeadFeedback" style="font-size:12px;min-height:16px;"></div>
+          <button type="submit" class="btn btn-emerald" style="width:100%;">Crear Lead en Pipeline</button>
+        </form>
+      </div>
+    </div>
+    {CRM_PIPELINE_JS}
+    """
+    return HTMLResponse(
+        content=_shell(tenant, "crm", "CRM & Pipeline", body),
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # --- Automated Sales Funnels (Dueño y Admin Empleado) ---
@@ -2286,6 +3767,17 @@ async def agents_page(
     cards = ""
     for a in agents:
         ch_label, ch_bg, ch_fg = CHANNEL_BADGES.get(a["channel"], (a["channel"], "#334155", "#fff"))
+        has_token = bool(a.get("access_token"))
+        tok_badge = (
+            '<span class="badge" style="background:rgba(16,185,129,0.14);color:#10b981;margin-left:6px;">🔐 Token AES-256 guardado</span>'
+            if has_token
+            else '<span class="badge" style="background:rgba(148,163,184,0.14);color:var(--muted);margin-left:6px;">Sin token propio</span>'
+        )
+        tok_placeholder = (
+            "•••• Token guardado (déjalo vacío para conservar el actual)"
+            if has_token
+            else "Token permanente de Meta (opcional, cifrado AES-256)"
+        )
         cards += f"""
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
@@ -2293,15 +3785,71 @@ async def agents_page(
               <span class="badge" style="background:{ch_bg};color:{ch_fg};">{html.escape(ch_label)}</span>
               <strong style="font-size:16px;margin-left:8px;">{html.escape(a['agent_name'])}</strong>
               <span style="font-size:12px;color:var(--muted);margin-left:8px;">({'🟢 Activo' if a['is_active'] else '⏸️ Pausado'} · ID: {html.escape(a['channel_account_id'] or 'Sin ID')})</span>
+              {tok_badge}
             </div>
-            <div style="display:flex;gap:6px;">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-primary" data-edit-agent="{a['id']}" style="padding:6px 12px;font-size:12px;">✏️ Editar</button>
               <form method="post" action="/agents/toggle" style="margin:0;"><input type="hidden" name="agent_id" value="{a['id']}"><button type="submit" class="btn btn-ghost" style="padding:6px 12px;font-size:12px;">Activar / Pausar</button></form>
               <form method="post" action="/agents/delete" style="margin:0;"><input type="hidden" name="agent_id" value="{a['id']}"><button type="submit" class="btn btn-danger">Eliminar</button></form>
             </div>
           </div>
           <p style="margin:10px 0 0;font-size:13px;color:var(--muted);">{html.escape(a['system_instructions'])}</p>
+          <div id="editAgentBox-{a['id']}" style="display:none;margin-top:14px;padding-top:14px;border-top:1px solid var(--border);">
+            <form method="post" action="/agents/update" style="display:flex;flex-direction:column;gap:10px;">
+              <input type="hidden" name="agent_id" value="{a['id']}">
+              <div style="display:flex;gap:10px;flex-wrap:wrap;">
+                <div style="flex:1;min-width:220px;">
+                  <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Nombre del agente</label>
+                  <input class="input" name="agent_name" value="{html.escape(a['agent_name'], quote=True)}" required maxlength="80">
+                </div>
+                <div style="flex:1;min-width:220px;">
+                  <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Phone Number ID o Page/IG ID</label>
+                  <input class="input" name="channel_account_id" value="{html.escape(a.get('channel_account_id') or '', quote=True)}" placeholder="Phone Number ID o Page/IG ID (opcional)" maxlength="60">
+                </div>
+              </div>
+              <div>
+                <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Token permanente de Meta (AES-256 · opcional)</label>
+                <input class="input" type="password" name="access_token" autocomplete="new-password" placeholder="{html.escape(tok_placeholder, quote=True)}">
+              </div>
+              <div>
+                <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Instrucciones comerciales</label>
+                <textarea class="textarea" name="system_instructions" rows="3" required maxlength="2000">{html.escape(a['system_instructions'])}</textarea>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button type="submit" class="btn btn-emerald">Guardar Cambios</button>
+                <button type="button" class="btn btn-ghost" data-cancel-agent="{a['id']}">Cancelar</button>
+              </div>
+            </form>
+          </div>
         </div>
         """
+
+    agents_js = """
+    <script>
+      (function() {
+        document.querySelectorAll("[data-edit-agent]").forEach(function(btn) {
+          btn.addEventListener("click", function() {
+            var id = btn.getAttribute("data-edit-agent");
+            var box = document.getElementById("editAgentBox-" + id);
+            if (!box) return;
+            var open = box.style.display === "block";
+            box.style.display = open ? "none" : "block";
+            if (!open) {
+              var inp = box.querySelector("input[name='agent_name']");
+              if (inp) inp.focus();
+            }
+          });
+        });
+        document.querySelectorAll("[data-cancel-agent]").forEach(function(btn) {
+          btn.addEventListener("click", function() {
+            var id = btn.getAttribute("data-cancel-agent");
+            var box = document.getElementById("editAgentBox-" + id);
+            if (box) box.style.display = "none";
+          });
+        });
+      })();
+    </script>
+    """
 
     body = f"""
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px;">
@@ -2338,6 +3886,7 @@ async def agents_page(
       <code style="display:block;padding:10px;background:var(--card-2);border-radius:8px;color:var(--cyan);font-size:12px;overflow-x:auto;">{html.escape(widget_code)}</code>
     </div>
     {cards or "<p style='color:var(--muted);'>No tienes agentes creados todavía.</p>"}
+    {agents_js}
     """
     return _shell(tenant, "agents", "Mis Agentes IA", body)
 
@@ -2357,8 +3906,64 @@ async def agents_create(
     plan_info = PLAN_LIMITS.get(tenant.get("plan_tier", "trial"), PLAN_LIMITS["trial"])
     if len(existing) >= plan_info["max_agents"]:
         return RedirectResponse(url="/agents?error=Límite+de+agentes+alcanzado+para+tu+plan", status_code=303)
-    await create_agent(tenant["tenant_id"], agent_name, channel, channel_account_id, access_token, system_instructions)
+    try:
+        await create_agent(tenant["tenant_id"], agent_name, channel, channel_account_id, access_token, system_instructions)
+    except asyncpg.UniqueViolationError:
+        return RedirectResponse(
+            url="/agents?error=Ese+Phone+Number+ID+o+cuenta+ya+está+asignado+a+otro+agente",
+            status_code=303,
+        )
     return RedirectResponse(url="/agents?saved=Agente+creado", status_code=303)
+
+
+@app.post("/agents/update")
+async def agents_update(
+    request: Request,
+    agent_id: int = Form(...),
+    agent_name: str = Form(...),
+    channel_account_id: str = Form(""),
+    access_token: str = Form(""),
+    system_instructions: str = Form(...),
+    tenant: dict = Depends(require_permission("agents.manage")),
+):
+    verify_same_origin(request)
+    if not agent_name.strip() or not system_instructions.strip():
+        return RedirectResponse(
+            url="/agents?error=El+nombre+y+las+instrucciones+comerciales+son+obligatorios",
+            status_code=303,
+        )
+    try:
+        updated = await update_agent(
+            tenant["tenant_id"],
+            agent_id,
+            agent_name,
+            channel_account_id,
+            system_instructions,
+            access_token,
+        )
+    except asyncpg.UniqueViolationError:
+        return RedirectResponse(
+            url="/agents?error=Ese+Phone+Number+ID+o+cuenta+ya+está+asignado+a+otro+agente",
+            status_code=303,
+        )
+    if not updated:
+        return RedirectResponse(url="/agents?error=Agente+no+encontrado", status_code=303)
+    await log_audit_event(
+        tenant["tenant_id"],
+        "agents.updated",
+        "user",
+        str(tenant["user_id"]),
+        tenant["user_email"],
+        "agent",
+        str(agent_id),
+        _get_client_ip(request),
+        after_data={
+            "agent_name": agent_name.strip()[:80],
+            "channel_account_id": channel_account_id.strip()[:60],
+            "token_updated": bool(access_token.strip()),
+        },
+    )
+    return RedirectResponse(url="/agents?saved=Agente+actualizado+correctamente", status_code=303)
 
 
 @app.post("/agents/toggle")

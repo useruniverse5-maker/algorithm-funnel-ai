@@ -9,6 +9,7 @@ _LOCAL_SEEN_IDS = set()
 _LOCAL_PAUSED = set()
 _LOCAL_LOGIN_FAILS: dict[str, list[float]] = {}
 _LOCAL_OAUTH_STATES: dict[str, float] = {}
+_LOCAL_RATE_LIMITS: dict[str, list[float]] = {}
 
 QUEUE_KEY = "omnichannel:incoming_jobs"
 
@@ -27,8 +28,10 @@ async def init_redis() -> None:
 
 
 async def close_redis() -> None:
+    global _redis_client
     if _redis_client:
         await _redis_client.aclose()
+        _redis_client = None
 
 
 async def store_oauth_state(state: str, ttl_sec: int = 600) -> None:
@@ -70,16 +73,20 @@ async def is_duplicate_message(message_id: str) -> bool:
 async def is_rate_limited(
     tenant_id: str, sender_key: str, max_msgs: int = 20, window_sec: int = 60
 ) -> bool:
-    if not _redis_client:
-        return False
-    try:
-        key = f"ratelimit:{tenant_id}:{sender_key}"
-        count = await _redis_client.incr(key)
-        if count == 1:
-            await _redis_client.expire(key, window_sec)
-        return count > max_msgs
-    except Exception:
-        return False
+    key = f"ratelimit:{tenant_id}:{sender_key}"
+    if _redis_client:
+        try:
+            count = await _redis_client.incr(key)
+            if count == 1:
+                await _redis_client.expire(key, window_sec)
+            return count > max_msgs
+        except Exception:
+            pass
+    now = time.time()
+    recent = [t for t in _LOCAL_RATE_LIMITS.get(key, []) if now - t < window_sec]
+    recent.append(now)
+    _LOCAL_RATE_LIMITS[key] = recent
+    return len(recent) > max_msgs
 
 
 async def is_login_blocked(client_ip: str, max_attempts: int = 5) -> bool:
@@ -121,10 +128,9 @@ async def set_redis_ai_paused(tenant_id: str, channel: str, user_id: str, paused
     key = f"ai_paused:{tenant_id}:{channel}:{user_id}"
     if _redis_client:
         try:
-            if paused:
-                await _redis_client.set(key, "1", ex=86400)
-            else:
-                await _redis_client.delete(key)
+            await _redis_client.set(key, "1" if paused else "0", ex=86400)
+            _LOCAL_PAUSED.discard(key)
+            return
         except Exception:
             pass
     if paused:
@@ -140,6 +146,7 @@ async def is_redis_ai_paused(tenant_id: str, channel: str, user_id: str) -> Opti
             val = await _redis_client.get(key)
             if val is not None:
                 return val == "1"
+            return None
         except Exception:
             pass
     return True if key in _LOCAL_PAUSED else None

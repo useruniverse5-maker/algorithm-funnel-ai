@@ -4,17 +4,30 @@ Multi-tenant omnichannel AI platform built with **FastAPI**, **PostgreSQL**, **R
 
 > **Portfolio Build / MVP** — Includes production-ready Docker/Caddy templates, security hardening, and simulation fallbacks so every workflow can be tested locally with or without external API credentials.
 
-## Screenshots
+## Demo y Capturas
 
-*(Add screenshots after capturing them — see instructions below)*
+- **Video Demo Comercial (1080p Full HD con locución neural y subtítulos):** [demo_output/demo_comercial_final.mp4](demo_output/demo_comercial_final.mp4)
+- **Guion comercial sincronizado:** [demo_output/guion_demo.md](demo_output/guion_demo.md)
 
-- `docs/screenshots/landing.png` — Responsive commercial landing page with interactive product preview
-- `docs/screenshots/inbox.png` — 3-column omnichannel inbox (Dark & Light themes)
-- `docs/screenshots/funnels.png` — Multi-step automated sales funnel builder & execution logs
+| Landing Comercial | Inbox Omnicanal IA en Vivo |
+| :---: | :---: |
+| ![Landing Page](demo_output/screenshots/01_landing.png) | ![Inbox Omnicanal en Tiempo Real](demo_output/screenshots/02_inbox.png) |
+
+| CRM & Pipeline Kanban (`/crm`) | Embudos de Venta IA (`/funnels`) |
+| :---: | :---: |
+| ![CRM & Pipeline Kanban](demo_output/screenshots/03_crm_kanban.png) | ![Embudos de Venta IA](demo_output/screenshots/04_funnels.png) |
+
+| Mis Agentes IA (`/agents`) | Ventas, Órdenes e Inventario (`/orders`) |
+| :---: | :---: |
+| ![Mis Agentes IA](demo_output/screenshots/05_agents.png) | ![Ventas y Órdenes](demo_output/screenshots/06_inventory_orders.png) |
 
 ## Key Features
 
-- **3-Column Omnichannel Inbox & CRM:** Unified view for WhatsApp, Instagram DM, Facebook Messenger, Web Widget, and SMS with live search, channel filters, customer 360° sidebar, and 1-click human handoff (auto-pauses AI when a human replies).
+- **3-Column Omnichannel Inbox & Real-Time WebSocket Sync (`/inbox`):** Unified view for WhatsApp, Instagram DM, Facebook Messenger, Web Widget, and SMS with live Redis Pub/Sub → WebSocket updates (Cloudflare Tunnel keepalive-ready), customer 360° clickable CRM drawer, and 1-click human handoff (auto-pauses AI and active funnels when a human replies).
+- **Dedicated CRM & Pipeline (`/crm`):** Interactive Kanban board (drag & drop + quick stage selector across `Nuevo`, `Calificado`, `En Seguimiento`, `Propuesta Enviada`, `Ganado`, `Perdido`) and compact Table view, live KPIs & conversion rate, real-time AI/Human/Escalated handler badges, manual lead creation, and RBAC-protected CSV export.
+- **Editable Multi-Channel AI Agents (`/agents`):** Create, edit (preserving AES-256 encrypted tokens when left blank), pause/resume, and manage per-channel commercial instructions.
+- **Inventory, Orders & 3-Tier RBAC (`/inventory`, `/orders`, `/team`):** Stock reservations, blind physical counts, accountant-ready CSV exports with formula-injection protection, and Owner/Admin/Agent role hierarchy.
+- **Automated Testing & Red Team Security Suite (`tests/`):** 35 `pytest` tests covering E2E multi-channel flows, CRM Kanban, cross-container pause/resume, RBAC, and 6 Red Team attack vectors.
 - **Automated Multi-Step Sales Funnels:** Background worker (`app/worker.py`) executing scheduled sequences:
   1. Immediate WhatsApp qualification message
   2. Delayed AI-generated HTML email with custom tenant branding (logo, banner image, brand color, CTA button, signature + live preview)

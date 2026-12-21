@@ -228,9 +228,19 @@ async def init_db() -> None:
                             client_name TEXT NOT NULL,
                             service_needed TEXT NOT NULL,
                             project_goal TEXT NOT NULL,
+                            status TEXT NOT NULL DEFAULT 'Nuevo',
+                            notes TEXT NOT NULL DEFAULT '',
+                            assigned_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                            assigned_user_name TEXT NOT NULL DEFAULT '',
+                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                         );
                         ALTER TABLE qualified_leads ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'whatsapp';
+                        ALTER TABLE qualified_leads ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'Nuevo';
+                        ALTER TABLE qualified_leads ADD COLUMN IF NOT EXISTS notes TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE qualified_leads ADD COLUMN IF NOT EXISTS assigned_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;
+                        ALTER TABLE qualified_leads ADD COLUMN IF NOT EXISTS assigned_user_name TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE qualified_leads ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
                         CREATE INDEX IF NOT EXISTS idx_messages_tenant_ch_phone
                             ON messages (tenant_id, channel, user_phone, id DESC);
@@ -324,8 +334,10 @@ async def init_db() -> None:
 
 
 async def close_db() -> None:
+    global _pool
     if _pool:
         await _pool.close()
+        _pool = None
 
 
 async def register_tenant_and_owner(
@@ -1001,6 +1013,56 @@ async def create_agent(
         )
 
 
+async def update_agent(
+    tenant_id: str,
+    agent_id: int,
+    agent_name: str,
+    channel_account_id: str,
+    system_instructions: str,
+    access_token: str = "",
+) -> bool:
+    clean_name = agent_name.strip()[:80]
+    clean_acct = channel_account_id.strip()[:60]
+    clean_instr = system_instructions.strip()[:2000]
+    clean_token = (access_token or "").strip()
+
+    async with _pool.acquire() as conn:
+        if clean_token:
+            enc_tok = encrypt_secret(clean_token)
+            res = await conn.execute(
+                """
+                UPDATE agents
+                SET agent_name = $3,
+                    channel_account_id = $4,
+                    system_instructions = $5,
+                    encrypted_token = $6
+                WHERE tenant_id = $1 AND id = $2;
+                """,
+                tenant_id,
+                agent_id,
+                clean_name,
+                clean_acct,
+                clean_instr,
+                enc_tok,
+            )
+        else:
+            res = await conn.execute(
+                """
+                UPDATE agents
+                SET agent_name = $3,
+                    channel_account_id = $4,
+                    system_instructions = $5
+                WHERE tenant_id = $1 AND id = $2;
+                """,
+                tenant_id,
+                agent_id,
+                clean_name,
+                clean_acct,
+                clean_instr,
+            )
+    return str(res).endswith(" 1")
+
+
 async def toggle_agent_status(tenant_id: str, agent_id: int) -> None:
     async with _pool.acquire() as conn:
         await conn.execute(
@@ -1152,6 +1214,38 @@ async def advance_funnel_run(
         )
 
 
+async def pause_active_funnel_runs_for_contact(
+    tenant_id: str, contact_identifier: str, reason: str
+) -> int:
+    """Pausa embudos activos para un prospecto cuando responde o un humano toma el control."""
+    clean_contact = (contact_identifier or "").strip()
+    if not clean_contact or not _pool:
+        return 0
+    digits = "".join(ch for ch in clean_contact if ch.isdigit())
+    async with _pool.acquire() as conn:
+        res = await conn.execute(
+            """
+            UPDATE funnel_runs
+            SET status = 'paused', last_log = $3
+            WHERE tenant_id = $1
+              AND status = 'active'
+              AND (
+                  prospect_phone = $2
+                  OR prospect_email = $2
+                  OR ($4 <> '' AND regexp_replace(prospect_phone, '[^0-9]', '', 'g') = $4)
+              );
+            """,
+            tenant_id,
+            clean_contact,
+            reason.strip()[:500],
+            digits,
+        )
+    try:
+        return int(str(res).split()[-1])
+    except Exception:
+        return 0
+
+
 async def list_recent_funnel_runs(tenant_id: str) -> list[dict]:
     async with _pool.acquire() as conn:
         rows = await conn.fetch(
@@ -1211,7 +1305,14 @@ async def save_message(
             INSERT INTO conversations (tenant_id, channel, user_phone, customer_name, updated_at)
             VALUES ($1, $2, $3, $4, NOW())
             ON CONFLICT (tenant_id, channel, user_phone)
-            DO UPDATE SET customer_name = EXCLUDED.customer_name, updated_at = NOW();
+            DO UPDATE SET
+                customer_name = CASE
+                    WHEN EXCLUDED.customer_name IN ('', 'Usuario')
+                         AND conversations.customer_name NOT IN ('', 'Usuario')
+                    THEN conversations.customer_name
+                    ELSE EXCLUDED.customer_name
+                END,
+                updated_at = NOW();
             """,
             tenant_id,
             channel,
@@ -1280,6 +1381,24 @@ async def is_db_conversation_paused(tenant_id: str, channel: str, user_phone: st
         return bool(val)
 
 
+LEAD_STATUSES = (
+    "Nuevo",
+    "Calificado",
+    "En Seguimiento",
+    "Propuesta Enviada",
+    "Ganado",
+    "Perdido",
+)
+
+
+def _normalize_lead_status(raw_status: str | None) -> str:
+    clean = (raw_status or "").strip()
+    for st in LEAD_STATUSES:
+        if st.lower() == clean.lower():
+            return st
+    return "Nuevo"
+
+
 async def save_lead(
     tenant_id: str,
     channel: str,
@@ -1287,12 +1406,17 @@ async def save_lead(
     client_name: str,
     service_needed: str,
     project_goal: str,
-) -> None:
+    status: str = "Nuevo",
+) -> int:
+    clean_status = _normalize_lead_status(status)
     async with _pool.acquire() as conn:
-        await conn.execute(
+        lid = await conn.fetchval(
             """
-            INSERT INTO qualified_leads (tenant_id, channel, user_phone, client_name, service_needed, project_goal)
-            VALUES ($1, $2, $3, $4, $5, $6);
+            INSERT INTO qualified_leads (
+                tenant_id, channel, user_phone, client_name, service_needed, project_goal, status
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            RETURNING id;
             """,
             tenant_id,
             channel,
@@ -1300,7 +1424,441 @@ async def save_lead(
             client_name,
             service_needed,
             project_goal,
+            clean_status,
         )
+        return int(lid)
+
+
+def _compute_lead_handler(
+    conv_row: Optional[dict],
+    msgs: list[dict],
+    agents_by_ch: dict[str, str],
+    default_agent_name: str,
+    assigned_user_name: str,
+    lead_channel: str,
+) -> dict:
+    """Determina en tiempo real si el lead está atendido por IA, Humano o Escalado esperando humano."""
+    conv_ch = (conv_row or {}).get("channel") or lead_channel or "whatsapp"
+    ai_paused = bool((conv_row or {}).get("ai_paused", False))
+
+    if ai_paused:
+        # Buscar si algún humano ya tomó el control explícitamente o respondió después del último mensaje IA
+        human_name = ""
+        for m in reversed(msgs):
+            sender = str(m.get("sender") or "")
+            content = str(m.get("content") or "")
+            if sender.startswith("🎧"):
+                human_name = sender.replace("🎧", "").strip()
+                break
+            if sender == "⚙️ Sistema" and content.startswith("Control humano tomado por "):
+                human_name = content.replace("Control humano tomado por ", "").rstrip(".").strip()
+                break
+            if sender.startswith("🤖"):
+                # El último evento antes de pausar fue el bot (escalado automático) y nadie ha respondido aún
+                break
+
+        if human_name:
+            return {
+                "handler_mode": "human",
+                "handler_badge": "👤 Atendido por Humano",
+                "handler_name": human_name,
+                "ai_paused": True,
+                "conv_channel": conv_ch,
+            }
+        return {
+            "handler_mode": "escalated",
+            "handler_badge": "🚨 Escalado / Esperando humano",
+            "handler_name": assigned_user_name or "Pendiente de asesor",
+            "ai_paused": True,
+            "conv_channel": conv_ch,
+        }
+
+    ai_name = agents_by_ch.get(conv_ch) or agents_by_ch.get("whatsapp") or default_agent_name or "Agente IA"
+    return {
+        "handler_mode": "ai",
+        "handler_badge": "🤖 Atendido por IA",
+        "handler_name": ai_name,
+        "ai_paused": False,
+        "conv_channel": conv_ch,
+    }
+
+
+async def _find_lead_funnel(conn, tenant_id: str, user_phone: str) -> Optional[dict]:
+    clean = (user_phone or "").strip()
+    if not clean:
+        return None
+    digits = "".join(ch for ch in clean if ch.isdigit())
+    row = await conn.fetchrow(
+        """
+        SELECT r.id, r.funnel_id, r.current_step, r.status, r.last_log,
+               to_char(r.next_run_at, 'YYYY-MM-DD HH24:MI') AS next_run_at,
+               f.funnel_name
+        FROM funnel_runs r
+        JOIN funnels f ON f.id = r.funnel_id
+        WHERE r.tenant_id = $1
+          AND (
+              r.prospect_phone = $2
+              OR r.prospect_email = $2
+              OR ($3 <> '' AND regexp_replace(r.prospect_phone, '[^0-9]', '', 'g') = $3)
+          )
+        ORDER BY r.id DESC
+        LIMIT 1;
+        """,
+        tenant_id,
+        clean,
+        digits,
+    )
+    return dict(row) if row else None
+
+
+async def get_lead_detail(tenant_id: str, lead_id: int) -> Optional[dict]:
+    async with _pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT id, tenant_id, channel, user_phone, client_name, service_needed, project_goal,
+                   status, notes, assigned_user_id, assigned_user_name,
+                   to_char(created_at, 'YYYY-MM-DD HH24:MI') AS created_at,
+                   to_char(updated_at, 'YYYY-MM-DD HH24:MI') AS updated_at
+            FROM qualified_leads
+            WHERE tenant_id = $1 AND id = $2;
+            """,
+            tenant_id,
+            lead_id,
+        )
+        if not row:
+            return None
+        lead = dict(row)
+
+        # Conversación asociada (mismo canal o fallback al último canal de ese contacto)
+        conv = await conn.fetchrow(
+            """
+            SELECT channel, user_phone, customer_name, ai_paused
+            FROM conversations
+            WHERE tenant_id = $1 AND user_phone = $2
+            ORDER BY CASE WHEN channel = $3 THEN 0 ELSE 1 END, updated_at DESC
+            LIMIT 1;
+            """,
+            tenant_id,
+            lead["user_phone"],
+            lead["channel"],
+        )
+        conv_dict = dict(conv) if conv else None
+        msgs: list[dict] = []
+        if conv_dict:
+            mrows = await conn.fetch(
+                """
+                SELECT sender, content, to_char(created_at, 'HH24:MI') AS time
+                FROM messages
+                WHERE tenant_id = $1 AND channel = $2 AND user_phone = $3
+                ORDER BY id DESC LIMIT 15;
+                """,
+                tenant_id,
+                conv_dict["channel"],
+                conv_dict["user_phone"],
+            )
+            msgs = [dict(m) for m in reversed(mrows)]
+
+        agent_rows = await conn.fetch(
+            "SELECT channel, agent_name FROM agents WHERE tenant_id = $1 AND is_active = TRUE ORDER BY id ASC;",
+            tenant_id,
+        )
+        agents_by_ch: dict[str, str] = {}
+        default_agent_name = "Agente IA"
+        for ar in agent_rows:
+            if default_agent_name == "Agente IA":
+                default_agent_name = ar["agent_name"]
+            agents_by_ch.setdefault(ar["channel"], ar["agent_name"])
+
+        handler = _compute_lead_handler(
+            conv_dict,
+            msgs,
+            agents_by_ch,
+            default_agent_name,
+            lead.get("assigned_user_name") or "",
+            lead["channel"],
+        )
+        funnel = await _find_lead_funnel(conn, tenant_id, lead["user_phone"])
+
+        lead.update(handler)
+        lead["has_conversation"] = conv_dict is not None
+        lead["conv_user_phone"] = conv_dict["user_phone"] if conv_dict else lead["user_phone"]
+        lead["funnel"] = funnel
+        return lead
+
+
+async def update_lead_crm(
+    tenant_id: str,
+    lead_id: int,
+    status: str,
+    notes: Optional[str] = None,
+    assigned_user_id: Optional[int] = None,
+    update_assignee: bool = True,
+) -> Optional[dict]:
+    clean_status = _normalize_lead_status(status)
+
+    async with _pool.acquire() as conn:
+        existing = await conn.fetchrow(
+            "SELECT notes, assigned_user_id, assigned_user_name FROM qualified_leads WHERE tenant_id = $1 AND id = $2;",
+            tenant_id,
+            lead_id,
+        )
+        if not existing:
+            return None
+
+        final_notes = (notes or "").strip()[:2000] if notes is not None else existing["notes"]
+        resolved_uid: Optional[int] = existing["assigned_user_id"]
+        resolved_uname: str = existing["assigned_user_name"] or ""
+
+        if update_assignee:
+            resolved_uid = None
+            resolved_uname = ""
+            if assigned_user_id is not None:
+                urow = await conn.fetchrow(
+                    "SELECT id, full_name, email FROM users WHERE tenant_id = $1 AND id = $2 AND is_active = TRUE;",
+                    tenant_id,
+                    int(assigned_user_id),
+                )
+                if urow:
+                    resolved_uid = int(urow["id"])
+                    resolved_uname = (urow["full_name"] or urow["email"].split("@")[0].title())[:80]
+
+        res = await conn.execute(
+            """
+            UPDATE qualified_leads
+            SET status = $3,
+                notes = $4,
+                assigned_user_id = $5,
+                assigned_user_name = $6,
+                updated_at = NOW()
+            WHERE tenant_id = $1 AND id = $2;
+            """,
+            tenant_id,
+            lead_id,
+            clean_status,
+            final_notes,
+            resolved_uid,
+            resolved_uname,
+        )
+        if not str(res).endswith(" 1"):
+            return None
+
+    return await get_lead_detail(tenant_id, lead_id)
+
+
+async def create_manual_lead(
+    tenant_id: str,
+    client_name: str,
+    user_phone: str,
+    channel: str,
+    service_needed: str,
+    project_goal: str = "",
+    status: str = "Nuevo",
+    notes: str = "",
+    assigned_user_id: Optional[int] = None,
+) -> dict:
+    clean_status = _normalize_lead_status(status)
+    clean_ch = (channel or "whatsapp").strip().lower()[:30] or "whatsapp"
+    resolved_uid: Optional[int] = None
+    resolved_uname = ""
+
+    async with _pool.acquire() as conn:
+        if assigned_user_id is not None:
+            urow = await conn.fetchrow(
+                "SELECT id, full_name, email FROM users WHERE tenant_id = $1 AND id = $2 AND is_active = TRUE;",
+                tenant_id,
+                int(assigned_user_id),
+            )
+            if urow:
+                resolved_uid = int(urow["id"])
+                resolved_uname = (urow["full_name"] or urow["email"].split("@")[0].title())[:80]
+
+        lid = await conn.fetchval(
+            """
+            INSERT INTO qualified_leads (
+                tenant_id, channel, user_phone, client_name, service_needed,
+                project_goal, status, notes, assigned_user_id, assigned_user_name
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            RETURNING id;
+            """,
+            tenant_id,
+            clean_ch,
+            (user_phone or "").strip()[:40],
+            (client_name or "Prospecto").strip()[:80],
+            (service_needed or "Consulta general").strip()[:120],
+            (project_goal or "").strip()[:500],
+            clean_status,
+            (notes or "").strip()[:2000],
+            resolved_uid,
+            resolved_uname,
+        )
+    detail = await get_lead_detail(tenant_id, int(lid))
+    return detail or {"id": int(lid)}
+
+
+async def list_crm_leads(
+    tenant_id: str,
+    q: str = "",
+    channel: str = "",
+    status: str = "",
+    handler_mode: str = "",
+    assigned: str = "",
+    limit: int = 500,
+) -> list[dict]:
+    safe_limit = max(1, min(int(limit), 2000))
+    async with _pool.acquire() as conn:
+        lead_rows = await conn.fetch(
+            """
+            SELECT id, tenant_id, channel, user_phone, client_name, service_needed, project_goal,
+                   status, notes, assigned_user_id, assigned_user_name,
+                   to_char(created_at, 'YYYY-MM-DD HH24:MI') AS created_at,
+                   to_char(updated_at, 'YYYY-MM-DD HH24:MI') AS updated_at
+            FROM qualified_leads
+            WHERE tenant_id = $1
+            ORDER BY id DESC
+            LIMIT $2;
+            """,
+            tenant_id,
+            safe_limit,
+        )
+        if not lead_rows:
+            return []
+
+        conv_rows = await conn.fetch(
+            """
+            SELECT channel, user_phone, customer_name, ai_paused
+            FROM conversations
+            WHERE tenant_id = $1
+            ORDER BY updated_at DESC;
+            """,
+            tenant_id,
+        )
+        conv_by_key: dict[tuple[str, str], dict] = {}
+        conv_by_phone: dict[str, dict] = {}
+        for c in conv_rows:
+            cd = dict(c)
+            conv_by_key[(cd["channel"], cd["user_phone"])] = cd
+            conv_by_phone.setdefault(cd["user_phone"], cd)
+
+        # Últimos mensajes por conversación pausada para distinguir Humano vs Escalado
+        paused_msgs_by_conv: dict[tuple[str, str], list[dict]] = {}
+        for key, cd in conv_by_key.items():
+            if cd.get("ai_paused"):
+                mrows = await conn.fetch(
+                    """
+                    SELECT sender, content
+                    FROM messages
+                    WHERE tenant_id = $1 AND channel = $2 AND user_phone = $3
+                    ORDER BY id DESC LIMIT 12;
+                    """,
+                    tenant_id,
+                    key[0],
+                    key[1],
+                )
+                paused_msgs_by_conv[key] = [dict(m) for m in reversed(mrows)]
+
+        agent_rows = await conn.fetch(
+            "SELECT channel, agent_name FROM agents WHERE tenant_id = $1 AND is_active = TRUE ORDER BY id ASC;",
+            tenant_id,
+        )
+        agents_by_ch: dict[str, str] = {}
+        default_agent_name = "Agente IA"
+        for ar in agent_rows:
+            if default_agent_name == "Agente IA":
+                default_agent_name = ar["agent_name"]
+            agents_by_ch.setdefault(ar["channel"], ar["agent_name"])
+
+        funnel_rows = await conn.fetch(
+            """
+            SELECT r.id, r.prospect_phone, r.prospect_email, r.current_step, r.status,
+                   r.last_log, f.funnel_name
+            FROM funnel_runs r
+            JOIN funnels f ON f.id = r.funnel_id
+            WHERE r.tenant_id = $1
+            ORDER BY r.id DESC
+            LIMIT 500;
+            """,
+            tenant_id,
+        )
+        funnel_by_contact: dict[str, dict] = {}
+        funnel_by_digits: dict[str, dict] = {}
+        for fr in funnel_rows:
+            fd = dict(fr)
+            p_raw = (fd.get("prospect_phone") or "").strip()
+            e_raw = (fd.get("prospect_email") or "").strip().lower()
+            if p_raw:
+                funnel_by_contact.setdefault(p_raw, fd)
+                dig = "".join(ch for ch in p_raw if ch.isdigit())
+                if dig:
+                    funnel_by_digits.setdefault(dig, fd)
+            if e_raw:
+                funnel_by_contact.setdefault(e_raw, fd)
+
+        clean_q = (q or "").strip().lower()
+        clean_ch = (channel or "").strip().lower()
+        clean_st = (status or "").strip().lower()
+        clean_hm = (handler_mode or "").strip().lower()
+        clean_asg = (assigned or "").strip().lower()
+
+        items: list[dict] = []
+        for lr in lead_rows:
+            ld = dict(lr)
+            ld["status"] = _normalize_lead_status(ld.get("status"))
+            conv_match = conv_by_key.get((ld["channel"], ld["user_phone"])) or conv_by_phone.get(ld["user_phone"])
+            c_msgs = (
+                paused_msgs_by_conv.get((conv_match["channel"], conv_match["user_phone"]), [])
+                if conv_match
+                else []
+            )
+            handler = _compute_lead_handler(
+                conv_match,
+                c_msgs,
+                agents_by_ch,
+                default_agent_name,
+                ld.get("assigned_user_name") or "",
+                ld["channel"],
+            )
+            ld.update(handler)
+            ld["has_conversation"] = conv_match is not None
+            ld["conv_user_phone"] = conv_match["user_phone"] if conv_match else ld["user_phone"]
+
+            phone_str = (ld.get("user_phone") or "").strip()
+            phone_dig = "".join(ch for ch in phone_str if ch.isdigit())
+            ld["funnel"] = (
+                funnel_by_contact.get(phone_str)
+                or funnel_by_contact.get(phone_str.lower())
+                or (funnel_by_digits.get(phone_dig) if phone_dig else None)
+            )
+
+            # Aplicar filtros
+            if clean_q:
+                hay = " ".join(
+                    [
+                        str(ld.get("client_name") or ""),
+                        str(ld.get("user_phone") or ""),
+                        str(ld.get("service_needed") or ""),
+                        str(ld.get("project_goal") or ""),
+                        str(ld.get("notes") or ""),
+                    ]
+                ).lower()
+                if clean_q not in hay:
+                    continue
+            if clean_ch and clean_ch != "all" and (ld.get("channel") or "").lower() != clean_ch:
+                continue
+            if clean_st and clean_st != "all" and ld["status"].lower() != clean_st:
+                continue
+            if clean_hm and clean_hm != "all" and (ld.get("handler_mode") or "").lower() != clean_hm:
+                continue
+            if clean_asg and clean_asg != "all":
+                if clean_asg == "unassigned":
+                    if ld.get("assigned_user_id") is not None:
+                        continue
+                elif clean_asg.isdigit():
+                    if str(ld.get("assigned_user_id") or "") != clean_asg:
+                        continue
+
+            items.append(ld)
+
+        return items
 
 
 async def fetch_dashboard_data(tenant_id: str) -> tuple[list[dict], list[dict]]:
@@ -1314,6 +1872,9 @@ async def fetch_dashboard_data(tenant_id: str) -> tuple[list[dict], list[dict]]:
             tenant_id,
         )
         conversations = []
+        conv_by_key: dict[tuple[str, str], dict] = {}
+        conv_by_phone: dict[str, dict] = {}
+        msgs_by_conv: dict[tuple[str, str], list[dict]] = {}
         for c in conv_rows:
             msg_rows = await conn.fetch(
                 """
@@ -1325,22 +1886,59 @@ async def fetch_dashboard_data(tenant_id: str) -> tuple[list[dict], list[dict]]:
                 c["channel"],
                 c["user_phone"],
             )
-            conversations.append(
-                {
-                    "channel": c["channel"],
-                    "user_phone": c["user_phone"],
-                    "customer_name": c["customer_name"],
-                    "ai_paused": c["ai_paused"],
-                    "messages": [dict(m) for m in msg_rows],
-                }
-            )
+            msg_list = [dict(m) for m in msg_rows]
+            conv_obj = {
+                "channel": c["channel"],
+                "user_phone": c["user_phone"],
+                "customer_name": c["customer_name"],
+                "ai_paused": c["ai_paused"],
+                "messages": msg_list,
+            }
+            conversations.append(conv_obj)
+            conv_by_key[(c["channel"], c["user_phone"])] = conv_obj
+            conv_by_phone.setdefault(c["user_phone"], conv_obj)
+            msgs_by_conv[(c["channel"], c["user_phone"])] = msg_list
+
+        agent_rows = await conn.fetch(
+            "SELECT channel, agent_name FROM agents WHERE tenant_id = $1 AND is_active = TRUE ORDER BY id ASC;",
+            tenant_id,
+        )
+        agents_by_ch: dict[str, str] = {}
+        default_agent_name = "Agente IA"
+        for ar in agent_rows:
+            if default_agent_name == "Agente IA":
+                default_agent_name = ar["agent_name"]
+            agents_by_ch.setdefault(ar["channel"], ar["agent_name"])
+
         lead_rows = await conn.fetch(
             """
-            SELECT channel, user_phone, client_name, service_needed, project_goal,
+            SELECT id, channel, user_phone, client_name, service_needed, project_goal,
+                   status, notes, assigned_user_id, assigned_user_name,
                    to_char(created_at, 'YYYY-MM-DD HH24:MI') AS created_at
             FROM qualified_leads WHERE tenant_id = $1
-            ORDER BY id DESC LIMIT 15;
+            ORDER BY id DESC LIMIT 25;
             """,
             tenant_id,
         )
-        return conversations, [dict(l) for l in lead_rows]
+        leads = []
+        for l in lead_rows:
+            ld = dict(l)
+            conv_match = conv_by_key.get((ld["channel"], ld["user_phone"])) or conv_by_phone.get(ld["user_phone"])
+            c_msgs = (
+                msgs_by_conv.get((conv_match["channel"], conv_match["user_phone"]), [])
+                if conv_match
+                else []
+            )
+            handler = _compute_lead_handler(
+                conv_match,
+                c_msgs,
+                agents_by_ch,
+                default_agent_name,
+                ld.get("assigned_user_name") or "",
+                ld["channel"],
+            )
+            ld.update(handler)
+            ld["has_conversation"] = conv_match is not None
+            leads.append(ld)
+
+        return conversations, leads

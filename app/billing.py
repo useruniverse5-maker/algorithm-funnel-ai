@@ -5,6 +5,7 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from app.config import (
     APP_BASE_URL,
+    FREE_TRIAL_DAYS,
     STRIPE_PRICE_AGENCY,
     STRIPE_PRICE_AGENCY_ANNUAL,
     STRIPE_PRICE_GROWTH,
@@ -69,8 +70,8 @@ def create_checkout_redirect(
             "billing_currency": clean_curr,
         }
     }
-    if clean_plan == "growth" and not tenant.get("stripe_customer_id"):
-        sub_data["trial_period_days"] = 14
+    if FREE_TRIAL_DAYS > 0 and clean_plan == "growth" and not tenant.get("stripe_customer_id"):
+        sub_data["trial_period_days"] = FREE_TRIAL_DAYS
 
     kwargs: dict = {
         "mode": "subscription",

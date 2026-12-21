@@ -42,6 +42,7 @@ SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "").strip()
 SMTP_FROM_EMAIL = os.getenv("SMTP_FROM_EMAIL", SMTP_USER or "noreply@algorithmsoluciones.com").strip()
 
 # Stripe Billing (Suscripciones y Portal de Facturación)
+FREE_TRIAL_DAYS = max(0, int(os.getenv("FREE_TRIAL_DAYS", "0") or 0))
 STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "").strip()
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
 STRIPE_PRICE_STARTER = os.getenv("STRIPE_PRICE_STARTER", "").strip()

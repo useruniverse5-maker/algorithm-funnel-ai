@@ -1,5 +1,8 @@
 import asyncio
+import csv
+import io
 from typing import Any
+import asyncpg
 from fastapi import (
     APIRouter,
     Depends,
@@ -31,26 +34,32 @@ from app.core.quotas import (
 )
 from app.core.realtime import inbox_hub, is_allowed_origin
 from app.database import (
+    LEAD_STATUSES,
     bump_user_session_version,
+    create_manual_lead,
     fetch_dashboard_data,
     get_knowledge_docs,
+    get_lead_detail,
     get_monthly_usage_count,
     get_tenant_by_id,
     get_user_by_email,
     get_user_by_id,
+    list_crm_leads,
     list_funnels,
     list_pending_invites,
     list_recent_funnel_runs,
     list_tenant_agents,
     list_tenant_users,
     save_message,
+    update_agent,
+    update_lead_crm,
 )
 from app.modules.inventory.service import (
     list_movements,
     list_products,
     list_stock_counts,
 )
-from app.modules.orders.exports import query_sales_and_payments
+from app.modules.orders.exports import _safe_csv_cell, query_sales_and_payments
 from app.processor import send_outbound_message, set_ai_paused
 from app.redis_client import clear_failed_logins, is_login_blocked, record_failed_login
 from app.security import create_session_token, verify_password, verify_session_token
@@ -102,6 +111,30 @@ class BillingPrefsPayload(BaseModel):
     allowed_widget_origins: str = Field("", max_length=500)
 
 
+class AgentUpdatePayload(BaseModel):
+    agent_name: str = Field(..., min_length=1, max_length=80)
+    channel_account_id: str = Field("", max_length=60)
+    system_instructions: str = Field(..., min_length=1, max_length=2000)
+    access_token: str = Field("", max_length=1000)
+
+
+class LeadUpdatePayload(BaseModel):
+    status: str = Field("Nuevo", min_length=1, max_length=40)
+    notes: str | None = Field(None, max_length=2000)
+    assigned_user_id: int | None = None
+
+
+class LeadCreatePayload(BaseModel):
+    client_name: str = Field(..., min_length=1, max_length=80)
+    user_phone: str = Field(..., min_length=1, max_length=40)
+    channel: str = Field("whatsapp", max_length=30)
+    service_needed: str = Field(..., min_length=1, max_length=120)
+    project_goal: str = Field("", max_length=500)
+    status: str = Field("Nuevo", min_length=1, max_length=40)
+    notes: str = Field("", max_length=2000)
+    assigned_user_id: int | None = None
+
+
 def _make_session_token(
     user_id: int, tenant_id: str, email: str, session_version: int = 1
 ) -> str:
@@ -114,7 +147,8 @@ def _make_session_token(
 def _verify_api_origin(request: Request) -> None:
     origin = request.headers.get("origin") or request.headers.get("referer") or ""
     host = request.headers.get("host") or ""
-    if not is_allowed_origin(origin, host, APP_BASE_URL, IS_PRODUCTION):
+    forwarded_host = request.headers.get("x-forwarded-host") or ""
+    if not is_allowed_origin(origin, host, APP_BASE_URL, IS_PRODUCTION, forwarded_host):
         raise HTTPException(status_code=403, detail="Origen no autorizado.")
 
 
@@ -291,7 +325,13 @@ async def api_logout_all(
 
 # --- Inbox Omnicanal & WebSocket en Tiempo Real ---
 @router.get("/api/v1/inbox")
-async def api_inbox(tenant: dict[str, Any] = Depends(require_api_permission("inbox.operate"))):
+async def api_inbox(
+    response: Response,
+    tenant: dict[str, Any] = Depends(require_api_permission("inbox.operate")),
+):
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["X-Accel-Buffering"] = "no"
     tid = tenant["tenant_id"]
     conversations, leads = await fetch_dashboard_data(tid)
     agents = await list_tenant_agents(tid)
@@ -372,11 +412,303 @@ async def api_inbox_resume(
     return {"ok": True}
 
 
+@router.post("/api/v1/inbox/takeover")
+async def api_inbox_takeover(
+    request: Request,
+    payload: InboxResumePayload,
+    tenant: dict[str, Any] = Depends(require_api_permission("inbox.operate")),
+):
+    _verify_api_origin(request)
+    tid = tenant["tenant_id"]
+    ch = payload.channel.strip()[:30]
+    phone = payload.user_phone.strip()[:60]
+    await set_ai_paused(tid, ch, phone, True)
+    sys_msg = f"Control humano tomado por {tenant['user_name']}."
+    await save_message(tid, ch, phone, "Usuario", "⚙️ Sistema", sys_msg, "system")
+    await inbox_hub.publish(
+        tid,
+        "inbox.ai_status",
+        {"channel": ch, "user_phone": phone, "ai_paused": True, "content": sys_msg},
+    )
+    return {"ok": True}
+
+
+def _compute_crm_stats(leads: list[dict[str, Any]]) -> dict[str, Any]:
+    counts = {st: 0 for st in LEAD_STATUSES}
+    for item in leads:
+        st = item.get("status") or "Nuevo"
+        if st in counts:
+            counts[st] += 1
+        else:
+            counts["Nuevo"] += 1
+    total = len(leads)
+    won = counts["Ganado"]
+    conv_rate = round((won / total) * 100.0, 1) if total > 0 else 0.0
+    return {
+        "total": total,
+        "nuevo": counts["Nuevo"],
+        "calificado": counts["Calificado"],
+        "en_seguimiento": counts["En Seguimiento"],
+        "propuesta_enviada": counts["Propuesta Enviada"],
+        "ganado": won,
+        "perdido": counts["Perdido"],
+        "conversion_rate": conv_rate,
+    }
+
+
+def _build_leads_csv(leads: list[dict[str, Any]]) -> bytes:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "ID",
+            "Nombre",
+            "Telefono_Contacto",
+            "Canal",
+            "Servicio_Interes",
+            "Resumen",
+            "Estado",
+            "Atencion_Actual",
+            "Responsable_Actual",
+            "Asesor_Asignado",
+            "Embudo_Activo",
+            "Notas",
+            "Fecha_Creacion",
+        ]
+    )
+    for l in leads:
+        funnel = l.get("funnel")
+        funnel_txt = (
+            f"{funnel.get('funnel_name', '')} ({funnel.get('status', '')} · Paso {funnel.get('current_step', 1)})"
+            if funnel
+            else ""
+        )
+        writer.writerow(
+            [
+                _safe_csv_cell(l.get("id")),
+                _safe_csv_cell(l.get("client_name")),
+                _safe_csv_cell(l.get("user_phone")),
+                _safe_csv_cell(l.get("channel")),
+                _safe_csv_cell(l.get("service_needed")),
+                _safe_csv_cell(l.get("project_goal")),
+                _safe_csv_cell(l.get("status")),
+                _safe_csv_cell(l.get("handler_badge")),
+                _safe_csv_cell(l.get("handler_name")),
+                _safe_csv_cell(l.get("assigned_user_name")),
+                _safe_csv_cell(funnel_txt),
+                _safe_csv_cell(l.get("notes")),
+                _safe_csv_cell(l.get("created_at")),
+            ]
+        )
+    return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+
+@router.get("/api/v1/leads")
+async def api_list_leads(
+    response: Response,
+    q: str = Query(""),
+    channel: str = Query(""),
+    status: str = Query(""),
+    handler_mode: str = Query(""),
+    assigned: str = Query(""),
+    tenant: dict[str, Any] = Depends(require_api_permission("inbox.operate")),
+):
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["X-Accel-Buffering"] = "no"
+    tid = tenant["tenant_id"]
+    all_leads = await list_crm_leads(tid)
+    has_filters = any(
+        val and val.strip().lower() != "all"
+        for val in (q, channel, status, handler_mode, assigned)
+    )
+    filtered = (
+        await list_crm_leads(tid, q=q, channel=channel, status=status, handler_mode=handler_mode, assigned=assigned)
+        if has_filters
+        else all_leads
+    )
+    team = [
+        {
+            "id": m["id"],
+            "full_name": m.get("full_name") or m["email"].split("@")[0].title(),
+            "email": m["email"],
+            "role": normalize_role(m.get("role")),
+        }
+        for m in await list_tenant_users(tid)
+        if m.get("is_active", True)
+    ]
+    return jsonable_encoder(
+        {
+            "stats": _compute_crm_stats(all_leads),
+            "filtered_count": len(filtered),
+            "items": filtered,
+            "team": team,
+            "statuses": list(LEAD_STATUSES),
+            "can_export_csv": has_permission(tenant["user_role"], "reports.export_csv"),
+        }
+    )
+
+
+@router.post("/api/v1/leads", status_code=201)
+async def api_create_lead(
+    request: Request,
+    payload: LeadCreatePayload,
+    tenant: dict[str, Any] = Depends(require_api_permission("inbox.operate")),
+):
+    _verify_api_origin(request)
+    tid = tenant["tenant_id"]
+    if not payload.client_name.strip() or not payload.user_phone.strip() or not payload.service_needed.strip():
+        raise HTTPException(status_code=400, detail="Nombre, teléfono y servicio son obligatorios.")
+    if payload.status.strip() not in LEAD_STATUSES:
+        raise HTTPException(status_code=400, detail="Estado de lead inválido.")
+    created = await create_manual_lead(
+        tenant_id=tid,
+        client_name=payload.client_name,
+        user_phone=payload.user_phone,
+        channel=payload.channel,
+        service_needed=payload.service_needed,
+        project_goal=payload.project_goal,
+        status=payload.status,
+        notes=payload.notes,
+        assigned_user_id=payload.assigned_user_id,
+    )
+    await log_audit_event(
+        tid,
+        "crm.lead_created",
+        "user",
+        str(tenant["user_id"]),
+        tenant["user_email"],
+        "lead",
+        str(created.get("id", "")),
+        get_client_ip(request),
+        after_data={
+            "client_name": created.get("client_name"),
+            "status": created.get("status"),
+            "channel": created.get("channel"),
+        },
+    )
+    await inbox_hub.publish(
+        tid,
+        "inbox.lead_updated",
+        {
+            "lead_id": created.get("id"),
+            "status": created.get("status"),
+            "user_phone": created.get("user_phone"),
+        },
+    )
+    return jsonable_encoder({"ok": True, "lead": created})
+
+
+@router.get("/api/v1/leads/export.csv")
+async def api_export_leads_csv(
+    request: Request,
+    q: str = Query(""),
+    channel: str = Query(""),
+    status: str = Query(""),
+    handler_mode: str = Query(""),
+    assigned: str = Query(""),
+    tenant: dict[str, Any] = Depends(require_api_permission("reports.export_csv")),
+):
+    tid = tenant["tenant_id"]
+    rows = await list_crm_leads(
+        tid, q=q, channel=channel, status=status, handler_mode=handler_mode, assigned=assigned, limit=2000
+    )
+    csv_bytes = _build_leads_csv(rows)
+    await log_audit_event(
+        tid,
+        "crm.leads_csv_exported",
+        "user",
+        str(tenant["user_id"]),
+        tenant["user_email"],
+        "lead",
+        tid,
+        get_client_ip(request),
+        after_data={"rows": len(rows), "status": status, "channel": channel},
+    )
+    filename = f"crm_leads_{tid}.csv"
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/api/v1/leads/{lead_id}")
+async def api_lead_detail(
+    lead_id: int,
+    response: Response,
+    tenant: dict[str, Any] = Depends(require_api_permission("inbox.operate")),
+):
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    tid = tenant["tenant_id"]
+    lead = await get_lead_detail(tid, lead_id)
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead no encontrado.")
+    team = [
+        {
+            "id": m["id"],
+            "full_name": m.get("full_name") or m["email"].split("@")[0].title(),
+            "email": m["email"],
+            "role": normalize_role(m.get("role")),
+        }
+        for m in await list_tenant_users(tid)
+        if m.get("is_active", True)
+    ]
+    return jsonable_encoder({"lead": lead, "team": team, "statuses": list(LEAD_STATUSES)})
+
+
+@router.patch("/api/v1/leads/{lead_id}")
+async def api_update_lead(
+    lead_id: int,
+    request: Request,
+    payload: LeadUpdatePayload,
+    tenant: dict[str, Any] = Depends(require_api_permission("inbox.operate")),
+):
+    _verify_api_origin(request)
+    tid = tenant["tenant_id"]
+    if payload.status.strip() not in LEAD_STATUSES:
+        raise HTTPException(status_code=400, detail="Estado de lead inválido.")
+    update_notes = "notes" in payload.model_fields_set and payload.notes is not None
+    update_assignee = "assigned_user_id" in payload.model_fields_set
+    updated = await update_lead_crm(
+        tid,
+        lead_id,
+        payload.status,
+        payload.notes if update_notes else None,
+        payload.assigned_user_id if update_assignee else None,
+        update_assignee=update_assignee,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Lead no encontrado.")
+    await log_audit_event(
+        tid,
+        "crm.lead_updated",
+        "user",
+        str(tenant["user_id"]),
+        tenant["user_email"],
+        "lead",
+        str(lead_id),
+        get_client_ip(request),
+        after_data={
+            "status": updated["status"],
+            "assigned_user_id": updated.get("assigned_user_id"),
+            "has_notes": bool(updated.get("notes")),
+        },
+    )
+    await inbox_hub.publish(
+        tid,
+        "inbox.lead_updated",
+        {"lead_id": lead_id, "status": updated["status"], "user_phone": updated["user_phone"]},
+    )
+    return jsonable_encoder({"ok": True, "lead": updated})
+
+
 @router.websocket("/ws/inbox")
 async def ws_inbox(websocket: WebSocket):
     origin = websocket.headers.get("origin") or ""
     host = websocket.headers.get("host") or ""
-    if not is_allowed_origin(origin, host, APP_BASE_URL, IS_PRODUCTION):
+    forwarded_host = websocket.headers.get("x-forwarded-host") or ""
+    if not is_allowed_origin(origin, host, APP_BASE_URL, IS_PRODUCTION, forwarded_host):
         await websocket.close(code=1008)
         return
 
@@ -390,9 +722,13 @@ async def ws_inbox(websocket: WebSocket):
     try:
         await websocket.send_json({"type": "connected", "tenant_id": tid})
         while True:
-            msg = await websocket.receive_text()
-            if msg == "ping":
-                await websocket.send_json({"type": "pong"})
+            try:
+                msg = await asyncio.wait_for(websocket.receive_text(), timeout=25.0)
+                if msg == "ping":
+                    await websocket.send_json({"type": "pong"})
+            except asyncio.TimeoutError:
+                # Keepalive frecuente para evitar cierres por inactividad (~100s) en Cloudflare Tunnel
+                await websocket.send_json({"type": "ping"})
     except WebSocketDisconnect:
         inbox_hub.disconnect(tid, websocket)
     except Exception:
@@ -501,11 +837,58 @@ async def api_agents(tenant: dict[str, Any] = Depends(require_api_permission("ag
             "channel": a.get("channel"),
             "channel_account_id": a.get("channel_account_id", ""),
             "is_active": bool(a.get("is_active")),
+            "has_token": bool(a.get("access_token")),
             "system_instructions": a.get("system_instructions", ""),
         }
         for a in await list_tenant_agents(tenant["tenant_id"])
     ]
     return {"items": items, "max_agents": int(plan_spec.get("max_agents", 2))}
+
+
+@router.put("/api/v1/agents/{agent_id}")
+async def api_update_agent(
+    agent_id: int,
+    request: Request,
+    payload: AgentUpdatePayload,
+    tenant: dict[str, Any] = Depends(require_api_permission("agents.manage")),
+):
+    _verify_api_origin(request)
+    if not payload.agent_name.strip() or not payload.system_instructions.strip():
+        raise HTTPException(
+            status_code=400, detail="El nombre y las instrucciones comerciales son obligatorios."
+        )
+    try:
+        updated = await update_agent(
+            tenant["tenant_id"],
+            agent_id,
+            payload.agent_name,
+            payload.channel_account_id,
+            payload.system_instructions,
+            payload.access_token,
+        )
+    except asyncpg.UniqueViolationError:
+        raise HTTPException(
+            status_code=409,
+            detail="Ese Phone Number ID o cuenta ya está asignado a otro agente.",
+        )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Agente no encontrado.")
+    await log_audit_event(
+        tenant["tenant_id"],
+        "agents.updated",
+        "user",
+        str(tenant["user_id"]),
+        tenant["user_email"],
+        "agent",
+        str(agent_id),
+        get_client_ip(request),
+        after_data={
+            "agent_name": payload.agent_name.strip()[:80],
+            "channel_account_id": payload.channel_account_id.strip()[:60],
+            "token_updated": bool(payload.access_token.strip()),
+        },
+    )
+    return {"ok": True}
 
 
 @router.get("/api/v1/funnels")
