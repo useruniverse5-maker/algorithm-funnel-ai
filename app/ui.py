@@ -59,11 +59,34 @@ UI_ICONS = {
     "table": '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="9" y1="3" x2="9" y2="21"/></svg>',
     "columns": '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/><line x1="15" y1="3" x2="15" y2="21"/></svg>',
     "user": '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>',
-    "eye": '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>',
+    "eye": '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>',
+    "eye_off": '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>',
     "tag": '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>',
 }
 
 NAV_ICONS = UI_ICONS
+
+PASSWORD_TOGGLE_SCRIPT = f"""
+<script>
+  (function() {{
+    var EYE_OPEN = '{UI_ICONS["eye"]}';
+    var EYE_OFF = '{UI_ICONS["eye_off"]}';
+    document.addEventListener("click", function(ev) {{
+      var btn = ev.target && ev.target.closest ? ev.target.closest("button[data-pw-toggle]") : null;
+      if (!btn) return;
+      var wrap = btn.closest(".pw-field");
+      if (!wrap) return;
+      var inp = wrap.querySelector("input");
+      if (!inp) return;
+      var showing = inp.type === "text";
+      inp.type = showing ? "password" : "text";
+      btn.setAttribute("aria-pressed", showing ? "false" : "true");
+      btn.setAttribute("aria-label", showing ? "Mostrar contraseña" : "Ocultar contraseña");
+      btn.innerHTML = showing ? EYE_OPEN : EYE_OFF;
+    }});
+  }})();
+</script>
+"""
 
 THEME_TOGGLE_SCRIPT = f"""
 <script>
@@ -367,6 +390,58 @@ SAAS_CSS = """
     box-shadow: 0 0 0 3px var(--brand-soft);
   }
   .input::placeholder, .textarea::placeholder { color: var(--muted-2); }
+
+  /* Password visibility toggle */
+  .pw-field {
+    position: relative;
+    display: flex;
+    align-items: center;
+    width: 100%;
+  }
+  .pw-field .input {
+    padding-right: 46px;
+  }
+  .pw-toggle-btn {
+    position: absolute;
+    right: 2px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 38px;
+    height: 38px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    border: none;
+    border-radius: 7px;
+    color: var(--muted-2);
+    cursor: pointer;
+    padding: 0;
+    transition: color 0.16s ease, background 0.16s ease;
+  }
+  .pw-toggle-btn:hover {
+    color: var(--heading);
+    background: var(--card-2);
+  }
+  .pw-toggle-btn:focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: -2px;
+    color: var(--brand);
+  }
+  .pw-toggle-btn[aria-pressed="true"] {
+    color: var(--brand);
+  }
+  @media (max-width: 768px) {
+    .pw-field .input {
+      min-height: 44px;
+      padding-right: 48px;
+    }
+    .pw-toggle-btn {
+      width: 44px;
+      height: 44px;
+      right: 0;
+    }
+  }
 
   .btn {
     display: inline-flex; align-items: center; justify-content: center; gap: 7px;
@@ -894,6 +969,42 @@ def brand_logo_html(height: int = 30) -> str:
     )
 
 
+def password_input_html(
+    name: str,
+    placeholder: str = "••••••••",
+    autocomplete: str = "",
+    required: bool = True,
+    minlength: int | None = None,
+    pw_check_id: str = "",
+    input_id: str = "",
+) -> str:
+    attrs = [
+        'class="input"',
+        'type="password"',
+        f'name="{html.escape(name, quote=True)}"',
+        f'placeholder="{html.escape(placeholder, quote=True)}"',
+    ]
+    if input_id:
+        attrs.append(f'id="{html.escape(input_id, quote=True)}"')
+    if autocomplete:
+        attrs.append(f'autocomplete="{html.escape(autocomplete, quote=True)}"')
+    if pw_check_id:
+        attrs.append(f'data-pw-check="{html.escape(pw_check_id, quote=True)}"')
+    if minlength is not None:
+        attrs.append(f'minlength="{int(minlength)}"')
+    if required:
+        attrs.append("required")
+    return (
+        '<div class="pw-field">'
+        f'<input {" ".join(attrs)}>'
+        '<button type="button" class="pw-toggle-btn" data-pw-toggle '
+        'aria-label="Mostrar contraseña" aria-pressed="false">'
+        f'{UI_ICONS["eye"]}'
+        "</button>"
+        "</div>"
+    )
+
+
 def render_auth_shell(title: str, form_card_html: str, extra_scripts: str = "") -> str:
     chk = UI_ICONS["check"]
     return f"""
@@ -934,6 +1045,7 @@ def render_auth_shell(title: str, form_card_html: str, extra_scripts: str = "") 
           </div>
         </section>
       </main>
+      {PASSWORD_TOGGLE_SCRIPT}
       {extra_scripts}
     </body>
     </html>
@@ -1061,6 +1173,7 @@ def render_app_shell(
         <main class="main-pane">{body}</main>
       </div>
       {THEME_TOGGLE_SCRIPT}
+      {PASSWORD_TOGGLE_SCRIPT}
     </body>
     </html>
     """

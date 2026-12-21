@@ -162,6 +162,7 @@ from app.ui import (
     THEME_INIT_SCRIPT,
     UI_ICONS,
     brand_logo_html,
+    password_input_html,
     render_auth_shell,
     render_landing_page,
 )
@@ -1180,7 +1181,7 @@ async def login_page(error: str = Query(""), info: str = Query("")):
             <label style="font-size:12px;font-weight:600;color:var(--muted);">Contraseña</label>
             <a href="/forgot-password" style="font-size:12px;color:var(--brand);text-decoration:none;font-weight:600;">¿La olvidaste?</a>
           </div>
-          <input class="input" type="password" name="password" autocomplete="current-password" placeholder="••••••••" required>
+          {password_input_html("password", placeholder="••••••••", autocomplete="current-password", required=True)}
         </div>
         <button type="submit" class="btn btn-primary" style="width:100%;min-height:44px;margin-top:4px;">Entrar a Growth OS</button>
       </form>
@@ -1254,7 +1255,7 @@ async def signup_page(error: str = Query(""), plan: str = Query(""), billing: st
         <input class="input" type="text" name="full_name" placeholder="Tu nombre completo (Dueño)" required maxlength="80">
         <input class="input" type="text" name="website" placeholder="Sitio web o tienda Shopify (opcional)" maxlength="120">
         <input class="input" type="email" name="email" autocomplete="email" placeholder="Correo electrónico corporativo" required>
-        <input class="input" type="password" name="password" data-pw-check="signupPwRules" placeholder="Contraseña segura" required minlength="8">
+        {password_input_html("password", placeholder="Contraseña segura", autocomplete="new-password", required=True, minlength=8, pw_check_id="signupPwRules")}
         {password_checklist_html("signupPwRules")}
         <button type="submit" class="btn btn-primary" style="width:100%;min-height:44px;">Crear cuenta empresarial</button>
       </form>
@@ -1494,7 +1495,7 @@ async def invite_page(token: str = Query(""), error: str = Query("")):
       <form method="post" action="/invite" style="display:flex;flex-direction:column;gap:11px;">
         <input type="hidden" name="token" value="{html.escape(token)}">
         <input class="input" type="text" name="full_name" value="{html.escape(inv['full_name'])}" placeholder="Tu nombre completo" required maxlength="80">
-        <input class="input" type="password" name="password" data-pw-check="invPwRules" placeholder="Crea una contraseña segura" required minlength="8">
+        {password_input_html("password", placeholder="Crea una contraseña segura", autocomplete="new-password", required=True, minlength=8, pw_check_id="invPwRules")}
         {password_checklist_html("invPwRules")}
         <button type="submit" class="btn btn-primary" style="width:100%;min-height:44px;">Activar mi perfil</button>
       </form>
@@ -1576,7 +1577,7 @@ async def reset_password_page(token: str = Query(""), error: str = Query("")):
       {_notice_box(error, "err")}
       <form method="post" action="/reset-password" style="display:flex;flex-direction:column;gap:12px;">
         <input type="hidden" name="token" value="{html.escape(token)}">
-        <input class="input" type="password" name="new_password" data-pw-check="rstPwRules" placeholder="Nueva contraseña segura" required minlength="8">
+        {password_input_html("new_password", placeholder="Nueva contraseña segura", autocomplete="new-password", required=True, minlength=8, pw_check_id="rstPwRules")}
         {password_checklist_html("rstPwRules")}
         <button type="submit" class="btn btn-primary" style="width:100%;min-height:44px;">Guardar nueva contraseña</button>
       </form>
@@ -1666,8 +1667,8 @@ async def account_page(
         <div class="card">
           <h3 style="margin-top:0;display:flex;align-items:center;gap:8px;">{UI_ICONS["key"]}<span>Cambiar contraseña</span></h3>
           <form method="post" action="/account/password" style="display:flex;flex-direction:column;gap:10px;max-width:440px;">
-            <input class="input" type="password" name="current_password" placeholder="Contraseña actual" required>
-            <input class="input" type="password" name="new_password" data-pw-check="accPwRules" placeholder="Nueva contraseña segura" required minlength="8">
+            {password_input_html("current_password", placeholder="Contraseña actual", autocomplete="current-password", required=True)}
+            {password_input_html("new_password", placeholder="Nueva contraseña segura", autocomplete="new-password", required=True, minlength=8, pw_check_id="accPwRules")}
             {password_checklist_html("accPwRules")}
             <button type="submit" class="btn btn-primary" style="align-self:flex-start;">Actualizar contraseña</button>
           </form>
