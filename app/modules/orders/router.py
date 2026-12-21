@@ -17,6 +17,7 @@ from app.core.quotas import normalize_currency
 from app.core.tenant_context import tenant_transaction
 from app.modules.inventory.service import list_products
 from app.modules.orders.exports import build_accountant_csv, query_sales_and_payments
+from app.ui import UI_ICONS
 
 router = APIRouter()
 
@@ -116,7 +117,7 @@ async def orders_page(
         }
     )
     export_btn = (
-        f'<a href="/api/v1/exports/accountant.csv?{export_qs}" class="btn btn-emerald">📥 Descargar CSV para Contador</a>'
+        f'<a href="/api/v1/exports/accountant.csv?{export_qs}" class="btn btn-primary">{UI_ICONS["download"]}<span>Descargar CSV contador</span></a>'
         if can_export
         else ""
     )
@@ -132,9 +133,9 @@ async def orders_page(
     table_rows = ""
     for r in rows:
         pay_color = (
-            ("rgba(16,185,129,0.18)", "#10b981")
+            ("var(--brand-soft)", "var(--brand)")
             if r["payment_status"] == "paid"
-            else ("rgba(245,158,11,0.18)", "#f59e0b")
+            else ("var(--warning-soft)", "var(--warning)")
         )
         pay_action = ""
         if can_manage_pay and r["payment_status"] != "paid":
@@ -169,8 +170,8 @@ async def orders_page(
     body = f"""
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
       <div>
-        <h1 style="margin:0;font-size:24px;">🧾 Ventas, Cobros y Envíos</h1>
-        <div style="font-size:13px;color:var(--muted);">Ordena, filtra y concilia pedidos. El Dueño y Administradores pueden exportar el CSV limpio para el contador.</div>
+        <h1 style="margin:0;font-size:24px;">Ventas, cobros y envíos</h1>
+        <div style="font-size:13px;color:var(--muted);">Ordena, filtra y concilia pedidos. El Dueño y Administradores pueden exportar el CSV limpio para contabilidad.</div>
       </div>
       {export_btn}
     </div>
@@ -178,31 +179,33 @@ async def orders_page(
 
     <div class="kpi-grid">
       <div class="kpi-card"><div class="kpi-lbl">Órdenes filtradas</div><div class="kpi-val">{len(rows)}</div></div>
-      <div class="kpi-card"><div class="kpi-lbl">Total Cobrado</div><div class="kpi-val" style="color:var(--accent);">{paid_sum:.2f}</div></div>
-      <div class="kpi-card"><div class="kpi-lbl">Pendientes de Cobro</div><div class="kpi-val" style="color:#f59e0b;">{unpaid_count}</div></div>
-      <div class="kpi-card"><div class="kpi-lbl">En Tránsito / Entregados</div><div class="kpi-val" style="color:var(--cyan);">{shipped_count}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">Total cobrado</div><div class="kpi-val" style="color:var(--brand);">{paid_sum:.2f}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">Pendientes de cobro</div><div class="kpi-val" style="color:var(--warning);">{unpaid_count}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">En tránsito / entregados</div><div class="kpi-val" style="color:var(--info);">{shipped_count}</div></div>
     </div>
 
     <div class="card">
-      <h3 style="margin-top:0;">🔎 Filtrar y Ordenar para Revisión / Contador</h3>
+      <h3 style="margin-top:0;display:flex;align-items:center;gap:8px;">{UI_ICONS['sliders']}<span>Filtrar y ordenar para revisión</span></h3>
       <form method="get" action="/orders" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-        <input class="input" type="date" name="date_from" value="{html.escape(date_from)}" style="width:150px;" title="Desde">
-        <input class="input" type="date" name="date_to" value="{html.escape(date_to)}" style="width:150px;" title="Hasta">
-        <select name="payment_status" class="select" style="width:155px;">
+        <input class="input" type="date" name="date_from" value="{html.escape(date_from)}" style="flex:1;min-width:140px;" title="Desde">
+        <input class="input" type="date" name="date_to" value="{html.escape(date_to)}" style="flex:1;min-width:140px;" title="Hasta">
+        <select name="payment_status" class="select" style="flex:1;min-width:150px;">
           <option value="">Cobro: Todos</option>
           <option value="paid"{_sel(payment_status, "paid")}>Cobrado (paid)</option>
           <option value="pending"{_sel(payment_status, "pending")}>Pendiente</option>
           <option value="unpaid"{_sel(payment_status, "unpaid")}>Sin pagar</option>
           <option value="refunded"{_sel(payment_status, "refunded")}>Reembolsado</option>
         </select>
-        <select name="channel" class="select" style="width:145px;">
+        <select name="channel" class="select" style="flex:1;min-width:140px;">
           <option value="">Canal: Todos</option>
           <option value="whatsapp"{_sel(channel, "whatsapp")}>WhatsApp</option>
+          <option value="instagram"{_sel(channel, "instagram")}>Instagram</option>
+          <option value="messenger"{_sel(channel, "messenger")}>Messenger</option>
           <option value="shopify"{_sel(channel, "shopify")}>Shopify</option>
           <option value="web_widget"{_sel(channel, "web_widget")}>Web Chat</option>
           <option value="manual"{_sel(channel, "manual")}>Manual</option>
         </select>
-        <select name="sort_by" class="select" style="width:190px;">
+        <select name="sort_by" class="select" style="flex:1;min-width:180px;">
           <option value="date_desc"{_sel(sort_by, "date_desc")}>Ordenar: Más recientes</option>
           <option value="date_asc"{_sel(sort_by, "date_asc")}>Ordenar: Más antiguas</option>
           <option value="total_desc"{_sel(sort_by, "total_desc")}>Ordenar: Mayor importe</option>
@@ -216,7 +219,7 @@ async def orders_page(
     </div>
 
     <div class="card">
-      <h3 style="margin-top:0;">➕ Registrar Nueva Orden (Reserva o Descuenta Stock)</h3>
+      <h3 style="margin-top:0;display:flex;align-items:center;gap:8px;">{UI_ICONS['plus']}<span>Registrar nueva orden (reserva o descuenta stock)</span></h3>
       <form method="post" action="/orders/create" style="display:flex;flex-direction:column;gap:10px;">
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
           <input class="input" name="customer_name" placeholder="Nombre del cliente" required style="flex:1;min-width:180px;">

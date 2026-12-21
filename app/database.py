@@ -241,6 +241,11 @@ async def init_db() -> None:
                         ALTER TABLE qualified_leads ADD COLUMN IF NOT EXISTS assigned_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;
                         ALTER TABLE qualified_leads ADD COLUMN IF NOT EXISTS assigned_user_name TEXT NOT NULL DEFAULT '';
                         ALTER TABLE qualified_leads ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+                        ALTER TABLE qualified_leads ADD COLUMN IF NOT EXISTS utm_source TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE qualified_leads ADD COLUMN IF NOT EXISTS utm_medium TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE qualified_leads ADD COLUMN IF NOT EXISTS utm_campaign TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE qualified_leads ADD COLUMN IF NOT EXISTS gclid TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE qualified_leads ADD COLUMN IF NOT EXISTS external_lead_id TEXT NOT NULL DEFAULT '';
 
                         CREATE INDEX IF NOT EXISTS idx_messages_tenant_ch_phone
                             ON messages (tenant_id, channel, user_phone, id DESC);
@@ -838,6 +843,19 @@ async def regenerate_webhook_lead_key(tenant_id: str) -> str:
     return new_key
 
 
+async def set_webhook_lead_key(tenant_id: str, new_key: str) -> str:
+    clean = (new_key or "").strip()[:120]
+    if not clean:
+        return await regenerate_webhook_lead_key(tenant_id)
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE tenants SET webhook_lead_key = $2 WHERE tenant_id = $1;",
+            tenant_id,
+            clean,
+        )
+    return clean
+
+
 async def update_tenant_settings(
     tenant_id: str,
     company_name: str,
@@ -942,9 +960,10 @@ async def get_agent_by_id(tenant_id: str, agent_id: int) -> Optional[dict]:
 
 
 async def resolve_agent_for_webhook(channel: str, channel_account_id: Optional[str]) -> Optional[dict]:
+    clean_acct = str(channel_account_id or "").strip()
     async with _pool.acquire() as conn:
         row = None
-        if channel_account_id:
+        if clean_acct:
             row = await conn.fetchrow(
                 """
                 SELECT * FROM agents
@@ -952,9 +971,13 @@ async def resolve_agent_for_webhook(channel: str, channel_account_id: Optional[s
                 LIMIT 1;
                 """,
                 channel,
-                channel_account_id,
+                clean_acct,
             )
-        if not row:
+            # Strict multi-tenant isolation: an explicit unknown Page ID / IG ID / Phone ID
+            # must never fall back to another tenant's agent.
+            if not row:
+                return None
+        else:
             row = await conn.fetchrow(
                 """
                 SELECT * FROM agents
@@ -1407,15 +1430,21 @@ async def save_lead(
     service_needed: str,
     project_goal: str,
     status: str = "Nuevo",
+    utm_source: str = "",
+    utm_medium: str = "",
+    utm_campaign: str = "",
+    gclid: str = "",
+    external_lead_id: str = "",
 ) -> int:
     clean_status = _normalize_lead_status(status)
     async with _pool.acquire() as conn:
         lid = await conn.fetchval(
             """
             INSERT INTO qualified_leads (
-                tenant_id, channel, user_phone, client_name, service_needed, project_goal, status
+                tenant_id, channel, user_phone, client_name, service_needed, project_goal, status,
+                utm_source, utm_medium, utm_campaign, gclid, external_lead_id
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             RETURNING id;
             """,
             tenant_id,
@@ -1425,6 +1454,80 @@ async def save_lead(
             service_needed,
             project_goal,
             clean_status,
+            (utm_source or "").strip()[:120],
+            (utm_medium or "").strip()[:120],
+            (utm_campaign or "").strip()[:160],
+            (gclid or "").strip()[:160],
+            (external_lead_id or "").strip()[:120],
+        )
+        return int(lid)
+
+
+async def upsert_web_attribution_lead(
+    tenant_id: str,
+    visitor_id: str,
+    visitor_name: str,
+    text_preview: str,
+    utm_source: str = "",
+    utm_medium: str = "",
+    utm_campaign: str = "",
+    gclid: str = "",
+) -> int:
+    clean_src = (utm_source or "").strip()[:120]
+    clean_med = (utm_medium or "").strip()[:120]
+    clean_cmp = (utm_campaign or "").strip()[:160]
+    clean_gcl = (gclid or "").strip()[:160]
+    async with _pool.acquire() as conn:
+        existing_id = await conn.fetchval(
+            """
+            SELECT id FROM qualified_leads
+            WHERE tenant_id = $1 AND user_phone = $2
+            ORDER BY id DESC LIMIT 1;
+            """,
+            tenant_id,
+            visitor_id,
+        )
+        if existing_id:
+            await conn.execute(
+                """
+                UPDATE qualified_leads
+                SET utm_source = CASE WHEN utm_source = '' THEN $3 ELSE utm_source END,
+                    utm_medium = CASE WHEN utm_medium = '' THEN $4 ELSE utm_medium END,
+                    utm_campaign = CASE WHEN utm_campaign = '' THEN $5 ELSE utm_campaign END,
+                    gclid = CASE WHEN gclid = '' THEN $6 ELSE gclid END,
+                    updated_at = NOW()
+                WHERE tenant_id = $1 AND id = $2;
+                """,
+                tenant_id,
+                int(existing_id),
+                clean_src,
+                clean_med,
+                clean_cmp,
+                clean_gcl,
+            )
+            return int(existing_id)
+        service_lbl = (
+            f"Chat Web · {clean_cmp}"
+            if clean_cmp
+            else (f"Chat Web · {clean_src}" if clean_src else "Chat Web (Google Ads)")
+        )
+        lid = await conn.fetchval(
+            """
+            INSERT INTO qualified_leads (
+                tenant_id, channel, user_phone, client_name, service_needed, project_goal, status,
+                utm_source, utm_medium, utm_campaign, gclid
+            ) VALUES ($1, 'web_widget', $2, $3, $4, $5, 'Nuevo', $6, $7, $8, $9)
+            RETURNING id;
+            """,
+            tenant_id,
+            visitor_id[:40],
+            (visitor_name or "Visitante Web")[:80],
+            service_lbl[:120],
+            text_preview[:400],
+            clean_src,
+            clean_med,
+            clean_cmp,
+            clean_gcl,
         )
         return int(lid)
 
@@ -1442,7 +1545,6 @@ def _compute_lead_handler(
     ai_paused = bool((conv_row or {}).get("ai_paused", False))
 
     if ai_paused:
-        # Buscar si algún humano ya tomó el control explícitamente o respondió después del último mensaje IA
         human_name = ""
         for m in reversed(msgs):
             sender = str(m.get("sender") or "")
@@ -1450,33 +1552,35 @@ def _compute_lead_handler(
             if sender.startswith("🎧"):
                 human_name = sender.replace("🎧", "").strip()
                 break
-            if sender == "⚙️ Sistema" and content.startswith("Control humano tomado por "):
+            if sender.startswith("Asesor:"):
+                human_name = sender.split(":", 1)[1].strip()
+                break
+            if sender in {"⚙️ Sistema", "Sistema"} and content.startswith("Control humano tomado por "):
                 human_name = content.replace("Control humano tomado por ", "").rstrip(".").strip()
                 break
-            if sender.startswith("🤖"):
-                # El último evento antes de pausar fue el bot (escalado automático) y nadie ha respondido aún
+            if sender.startswith("🤖") or sender.startswith("Asistente:"):
                 break
 
         if human_name:
             return {
                 "handler_mode": "human",
-                "handler_badge": "👤 Atendido por Humano",
+                "handler_badge": "Atendido por Humano",
                 "handler_name": human_name,
                 "ai_paused": True,
                 "conv_channel": conv_ch,
             }
         return {
             "handler_mode": "escalated",
-            "handler_badge": "🚨 Escalado / Esperando humano",
+            "handler_badge": "Escalado / Esperando humano",
             "handler_name": assigned_user_name or "Pendiente de asesor",
             "ai_paused": True,
             "conv_channel": conv_ch,
         }
 
-    ai_name = agents_by_ch.get(conv_ch) or agents_by_ch.get("whatsapp") or default_agent_name or "Agente IA"
+    ai_name = agents_by_ch.get(conv_ch) or agents_by_ch.get("whatsapp") or default_agent_name or "Asistente"
     return {
         "handler_mode": "ai",
-        "handler_badge": "🤖 Atendido por IA",
+        "handler_badge": "Atendido por IA",
         "handler_name": ai_name,
         "ai_paused": False,
         "conv_channel": conv_ch,
@@ -1517,6 +1621,7 @@ async def get_lead_detail(tenant_id: str, lead_id: int) -> Optional[dict]:
             """
             SELECT id, tenant_id, channel, user_phone, client_name, service_needed, project_goal,
                    status, notes, assigned_user_id, assigned_user_name,
+                   utm_source, utm_medium, utm_campaign, gclid, external_lead_id,
                    to_char(created_at, 'YYYY-MM-DD HH24:MI') AS created_at,
                    to_char(updated_at, 'YYYY-MM-DD HH24:MI') AS updated_at
             FROM qualified_leads
@@ -1710,6 +1815,7 @@ async def list_crm_leads(
             """
             SELECT id, tenant_id, channel, user_phone, client_name, service_needed, project_goal,
                    status, notes, assigned_user_id, assigned_user_name,
+                   utm_source, utm_medium, utm_campaign, gclid, external_lead_id,
                    to_char(created_at, 'YYYY-MM-DD HH24:MI') AS created_at,
                    to_char(updated_at, 'YYYY-MM-DD HH24:MI') AS updated_at
             FROM qualified_leads
@@ -1838,6 +1944,9 @@ async def list_crm_leads(
                         str(ld.get("service_needed") or ""),
                         str(ld.get("project_goal") or ""),
                         str(ld.get("notes") or ""),
+                        str(ld.get("utm_source") or ""),
+                        str(ld.get("utm_campaign") or ""),
+                        str(ld.get("gclid") or ""),
                     ]
                 ).lower()
                 if clean_q not in hay:
@@ -1914,6 +2023,7 @@ async def fetch_dashboard_data(tenant_id: str) -> tuple[list[dict], list[dict]]:
             """
             SELECT id, channel, user_phone, client_name, service_needed, project_goal,
                    status, notes, assigned_user_id, assigned_user_name,
+                   utm_source, utm_medium, utm_campaign, gclid, external_lead_id,
                    to_char(created_at, 'YYYY-MM-DD HH24:MI') AS created_at
             FROM qualified_leads WHERE tenant_id = $1
             ORDER BY id DESC LIMIT 25;

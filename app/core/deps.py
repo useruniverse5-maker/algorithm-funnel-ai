@@ -7,7 +7,7 @@ from app.config import IS_PRODUCTION
 from app.core.permissions import has_permission, normalize_role
 from app.database import get_tenant_by_id, get_user_by_email, get_user_by_id
 from app.security import verify_session_token
-from app.ui import render_app_shell
+from app.ui import UI_ICONS, render_app_shell
 
 COOKIE_NAME = "saas_session"
 TRUST_PROXY_HEADERS = os.getenv("TRUST_PROXY_HEADERS", "false").strip().lower() == "true"
@@ -61,12 +61,14 @@ def notice_box(text: str, kind: str = "ok") -> str:
         return ""
     if kind == "err":
         return (
-            "<div style='background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.4);"
-            f"color:#fca5a5;padding:11px 14px;border-radius:10px;margin-bottom:16px;font-size:13px;'>⚠️ {html.escape(text)}</div>"
+            "<div style='display:flex;align-items:center;gap:8px;background:var(--danger-soft);"
+            "border:1px solid rgba(220,38,38,0.3);color:var(--danger);padding:11px 14px;"
+            f"border-radius:10px;margin-bottom:16px;font-size:13px;font-weight:500;'>{UI_ICONS['alert']}<span>{html.escape(text)}</span></div>"
         )
     return (
-        "<div style='background:rgba(16,185,129,0.15);border:1px solid rgba(16,185,129,0.4);"
-        f"color:#6ee7b7;padding:11px 14px;border-radius:10px;margin-bottom:16px;font-size:13px;'>✅ {html.escape(text)}</div>"
+        "<div style='display:flex;align-items:center;gap:8px;background:var(--brand-soft);"
+        "border:1px solid var(--brand-border);color:var(--brand);padding:11px 14px;"
+        f"border-radius:10px;margin-bottom:16px;font-size:13px;font-weight:500;'>{UI_ICONS['check']}<span>{html.escape(text)}</span></div>"
     )
 
 

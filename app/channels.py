@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Any, Optional
 import httpx
 
 GRAPH_BASE = "https://graph.facebook.com/v26.0"
@@ -15,7 +15,7 @@ def normalize_whatsapp_number(phone: str) -> str:
 
 def parse_meta_webhook(payload: dict) -> list[dict]:
     """Normalizes incoming webhooks from WhatsApp, Messenger, Instagram DM, and Meta Lead Ads."""
-    events = []
+    events: list[dict] = []
     obj_type = payload.get("object", "")
 
     for entry in payload.get("entry", []):
@@ -34,7 +34,7 @@ def parse_meta_webhook(payload: dict) -> list[dict]:
                             {
                                 "event_type": "chat_message",
                                 "channel": "whatsapp",
-                                "channel_account_id": phone_id,
+                                "channel_account_id": str(phone_id or ""),
                                 "message_id": msg["id"],
                                 "sender_id": msg["from"],
                                 "sender_name": name,
@@ -44,42 +44,67 @@ def parse_meta_webhook(payload: dict) -> list[dict]:
 
         elif obj_type in {"page", "instagram"}:
             channel_name = "messenger" if obj_type == "page" else "instagram"
-            page_or_ig_id = entry.get("id")
+            entry_id = str(entry.get("id") or "").strip()
 
-            # 1. Direct messages
+            # 1. Direct messages (standard Meta messaging array for Page / Instagram DM)
             for msg_event in entry.get("messaging", []):
-                if msg_event.get("message", {}).get("is_echo"):
+                msg_obj = msg_event.get("message") or {}
+                if msg_obj.get("is_echo"):
                     continue
-                text = msg_event.get("message", {}).get("text", "").strip()
-                mid = msg_event.get("message", {}).get("mid")
-                sender_psid = msg_event.get("sender", {}).get("id")
+                text = str(msg_obj.get("text") or "").strip()
+                mid = msg_obj.get("mid")
+                sender_psid = str((msg_event.get("sender") or {}).get("id") or "").strip()
+                recipient_id = str((msg_event.get("recipient") or {}).get("id") or "").strip()
+                account_id = entry_id or recipient_id
                 if text and mid and sender_psid:
                     events.append(
                         {
                             "event_type": "chat_message",
                             "channel": channel_name,
-                            "channel_account_id": page_or_ig_id,
-                            "message_id": mid,
+                            "channel_account_id": account_id,
+                            "message_id": str(mid),
                             "sender_id": sender_psid,
                             "sender_name": f"Usuario {channel_name.capitalize()}",
                             "text": text,
                         }
                     )
 
-            # 2. Meta Lead Ads Instant Form submissions (leadgen)
+            # 2. Meta Lead Ads Instant Form submissions (leadgen) & IG Graph changes.messages
             for change in entry.get("changes", []):
-                if change.get("field") == "leadgen":
-                    val = change.get("value", {})
-                    leadgen_id = str(val.get("leadgen_id", ""))
+                field = change.get("field")
+                val = change.get("value") or {}
+                if field == "leadgen":
+                    leadgen_id = str(val.get("leadgen_id", "")).strip()
                     if leadgen_id:
                         events.append(
                             {
                                 "event_type": "meta_lead_ad",
                                 "channel": "messenger",
-                                "channel_account_id": str(val.get("page_id") or page_or_ig_id),
+                                "channel_account_id": str(val.get("page_id") or entry_id),
                                 "message_id": f"leadgen.{leadgen_id}",
                                 "leadgen_id": leadgen_id,
                                 "form_id": str(val.get("form_id", "")),
+                            }
+                        )
+                elif field == "messages" and obj_type == "instagram":
+                    msg_obj = val.get("message") or {}
+                    if msg_obj.get("is_echo"):
+                        continue
+                    text = str(msg_obj.get("text") or "").strip()
+                    mid = msg_obj.get("mid")
+                    sender_psid = str((val.get("sender") or {}).get("id") or "").strip()
+                    recipient_id = str((val.get("recipient") or {}).get("id") or "").strip()
+                    account_id = entry_id or recipient_id
+                    if text and mid and sender_psid:
+                        events.append(
+                            {
+                                "event_type": "chat_message",
+                                "channel": "instagram",
+                                "channel_account_id": account_id,
+                                "message_id": str(mid),
+                                "sender_id": sender_psid,
+                                "sender_name": "Usuario Instagram",
+                                "text": text,
                             }
                         )
     return events
@@ -125,6 +150,43 @@ async def fetch_meta_lead_details(
     }
 
 
+def _classify_meta_error(status_code: int, body_text: str) -> dict[str, Any]:
+    """Identifies Meta Graph API errors including the 24-hour messaging window policy."""
+    error_code = None
+    error_subcode = None
+    message = body_text[:300]
+    try:
+        parsed = httpx.Response(status_code=status_code, text=body_text).json()
+        err = parsed.get("error") or {}
+        error_code = err.get("code")
+        error_subcode = err.get("error_subcode")
+        message = str(err.get("message") or message)
+    except Exception:
+        pass
+
+    msg_low = message.lower()
+    window_expired = (
+        error_code in {10, 131047}
+        or error_subcode in {2018278, 2534022}
+        or "outside of allowed window" in msg_low
+        or "24 hour" in msg_low
+        or "24-hour" in msg_low
+        or "re-engagement" in msg_low
+    )
+    return {
+        "ok": False,
+        "status_code": status_code,
+        "error_code": error_code,
+        "error_subcode": error_subcode,
+        "window_expired": window_expired,
+        "detail": (
+            "Ventana de mensajería de 24h expirada en Meta. Espera un nuevo mensaje del cliente o usa plantilla aprobada."
+            if window_expired
+            else message
+        ),
+    }
+
+
 async def send_channel_reply(
     channel: str,
     recipient_id: str,
@@ -132,13 +194,13 @@ async def send_channel_reply(
     channel_account_id: Optional[str],
     access_token: str,
     client: Optional[httpx.AsyncClient] = None,
-) -> None:
-    if channel in {"web_widget", "meta_ads_copilot", "email_agent"}:
-        return
+) -> dict[str, Any]:
+    if channel in {"web_widget", "meta_ads_copilot", "email_agent", "google_ads", "web_form"}:
+        return {"ok": True, "skipped": True, "detail": "internal_channel"}
 
     if not access_token:
         print(f"[{channel.upper()} OUTBOX -> {recipient_id}]: {text}", flush=True)
-        return
+        return {"ok": True, "simulated": True, "detail": "no_access_token"}
 
     http = client or httpx.AsyncClient(timeout=10.0)
     headers = {"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"}
@@ -146,7 +208,7 @@ async def send_channel_reply(
     if channel == "whatsapp":
         if not channel_account_id:
             print(f"[WHATSAPP OUTBOX (No Phone ID) -> {recipient_id}]: {text}", flush=True)
-            return
+            return {"ok": False, "status_code": 0, "window_expired": False, "detail": "missing_phone_number_id"}
         url = f"{GRAPH_BASE}/{channel_account_id}/messages"
         payload = {
             "messaging_product": "whatsapp",
@@ -155,15 +217,26 @@ async def send_channel_reply(
             "text": {"body": text},
         }
     elif channel in {"messenger", "instagram"}:
-        url = f"{GRAPH_BASE}/me/messages"
+        clean_acct = str(channel_account_id or "").strip()
+        target_node = clean_acct if clean_acct else "me"
+        url = f"{GRAPH_BASE}/{target_node}/messages"
         payload = {
             "recipient": {"id": recipient_id},
             "messaging_type": "RESPONSE",
             "message": {"text": text},
         }
     else:
-        return
+        return {"ok": True, "skipped": True, "detail": "unsupported_channel"}
 
-    res = await http.post(url, json=payload, headers=headers)
+    try:
+        res = await http.post(url, json=payload, headers=headers)
+    except Exception as exc:
+        print(f"[{channel.upper()} NETWORK ERROR]: {exc}", flush=True)
+        return {"ok": False, "status_code": 0, "window_expired": False, "detail": str(exc)}
+
     if res.status_code >= 400:
-        print(f"[{channel.upper()} API ERROR {res.status_code}]: {res.text}", flush=True)
+        err_info = _classify_meta_error(res.status_code, res.text)
+        print(f"[{channel.upper()} API ERROR {res.status_code}]: {err_info['detail']}", flush=True)
+        return err_info
+
+    return {"ok": True, "status_code": res.status_code, "window_expired": False, "detail": "sent"}

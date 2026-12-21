@@ -6,3 +6,6 @@ __pycache__
 .venv
 venv
 .vscode
+.tmp_demo_studio
+demo_output
+.pytest_cache

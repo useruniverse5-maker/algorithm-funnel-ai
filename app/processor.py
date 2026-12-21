@@ -1,4 +1,5 @@
 import asyncio
+from contextvars import ContextVar
 from typing import Optional
 import httpx
 from app.ads_analyst import sync_lead_to_meta_custom_audience
@@ -22,6 +23,7 @@ from app.database import (
     save_lead,
     save_message,
     set_db_conversation_paused,
+    upsert_web_attribution_lead,
 )
 from app.email_service import send_commercial_email
 from app.redis_client import is_rate_limited, is_redis_ai_paused, set_redis_ai_paused
@@ -29,6 +31,7 @@ from app.schemas import SupportDecision
 from app.sms_service import send_sms_message
 
 _http_client: Optional[httpx.AsyncClient] = None
+_active_outbound_agent: ContextVar[Optional[dict]] = ContextVar("active_outbound_agent", default=None)
 
 
 async def init_http_client() -> None:
@@ -60,10 +63,17 @@ async def set_ai_paused(tenant_id: str, channel: str, user_id: str, paused: bool
 
 
 async def send_outbound_message(
-    tenant_id: str, channel: str, recipient_id: str, text: str
-) -> None:
-    agents = await list_tenant_agents(tenant_id)
-    agent_cfg = next((a for a in agents if a["channel"] == channel and a["is_active"]), None)
+    tenant_id: str,
+    channel: str,
+    recipient_id: str,
+    text: str,
+) -> dict:
+    ctx_agent = _active_outbound_agent.get()
+    if ctx_agent and ctx_agent.get("tenant_id") == tenant_id and ctx_agent.get("channel") == channel:
+        agent_cfg = ctx_agent
+    else:
+        agents = await list_tenant_agents(tenant_id)
+        agent_cfg = next((a for a in agents if a["channel"] == channel and a["is_active"]), None)
     acct_id = agent_cfg.get("channel_account_id") if agent_cfg else None
     token = agent_cfg.get("access_token") if agent_cfg else ""
 
@@ -71,7 +81,7 @@ async def send_outbound_message(
         acct_id = acct_id or DEFAULT_PHONE_NUMBER_ID
         token = token or DEFAULT_WHATSAPP_TOKEN
 
-    await send_channel_reply(channel, recipient_id, text, acct_id, token, _http_client)
+    return await send_channel_reply(channel, recipient_id, text, acct_id, token, _http_client)
 
 
 async def _is_tenant_allowed_to_run_ai(tenant_cfg: dict) -> tuple[bool, str]:
@@ -120,6 +130,7 @@ async def process_incoming_message(
     channel_account_id: Optional[str] = None,
     tenant_id_override: Optional[str] = None,
     agent_id_override: Optional[int] = None,
+    attribution: Optional[dict] = None,
 ) -> SupportDecision:
     if tenant_id_override and agent_id_override:
         agent_cfg = await get_agent_by_id(tenant_id_override, agent_id_override)
@@ -156,10 +167,31 @@ async def process_incoming_message(
         )
 
     recent_history = await get_recent_context(tenant_id, active_channel, user_phone, limit=8)
-    user_sender = f"👤 {customer_name}"
+    user_sender = f"Cliente: {customer_name}"
     await save_message(
         tenant_id, active_channel, user_phone, customer_name, user_sender, text
     )
+    if active_channel == "web_widget" and attribution:
+        has_attr = any(
+            str(attribution.get(k) or "").strip()
+            for k in ("utm_source", "utm_medium", "utm_campaign", "gclid")
+        )
+        if has_attr:
+            await upsert_web_attribution_lead(
+                tenant_id=tenant_id,
+                visitor_id=user_phone,
+                visitor_name=customer_name,
+                text_preview=text[:240],
+                utm_source=str(attribution.get("utm_source") or ""),
+                utm_medium=str(attribution.get("utm_medium") or ""),
+                utm_campaign=str(attribution.get("utm_campaign") or ""),
+                gclid=str(attribution.get("gclid") or ""),
+            )
+            await inbox_hub.publish(
+                tenant_id,
+                "inbox.lead_updated",
+                {"channel": active_channel, "user_phone": user_phone},
+            )
     await pause_active_funnel_runs_for_contact(
         tenant_id,
         user_phone,
@@ -189,7 +221,7 @@ async def process_incoming_message(
     if not allowed:
         await set_ai_paused(tenant_id, active_channel, user_phone, True)
         await save_message(
-            tenant_id, active_channel, user_phone, customer_name, "⚙️ Sistema", reason, "system"
+            tenant_id, active_channel, user_phone, customer_name, "Sistema", reason, "system"
         )
         await inbox_hub.publish(
             tenant_id,
@@ -198,7 +230,7 @@ async def process_incoming_message(
                 "channel": active_channel,
                 "user_phone": user_phone,
                 "customer_name": customer_name,
-                "sender": "⚙️ Sistema",
+                "sender": "Sistema",
                 "content": reason,
                 "ai_paused": True,
             },
@@ -217,11 +249,12 @@ async def process_incoming_message(
         user_id=user_phone,
         customer_name=customer_name,
         recent_history=recent_history,
+        attribution=attribution,
     )
     decision = await _run_agent_with_fallback(text, deps)
 
-    agent_label = agent_cfg.get("agent_name", "AI Agent")
-    ai_sender = f"🤖 {agent_label} ({decision.intent})"
+    agent_label = agent_cfg.get("agent_name", "Asistente")
+    ai_sender = f"Asistente: {agent_label} ({decision.intent})"
     await save_message(
         tenant_id,
         active_channel,
@@ -231,17 +264,21 @@ async def process_incoming_message(
         decision.reply_text,
         decision.intent,
     )
-    await send_outbound_message(tenant_id, active_channel, user_phone, decision.reply_text)
+    tok_ctx = _active_outbound_agent.set(agent_cfg)
+    try:
+        await send_outbound_message(tenant_id, active_channel, user_phone, decision.reply_text)
+    finally:
+        _active_outbound_agent.reset(tok_ctx)
 
     if decision.escalate_to_human:
         await set_ai_paused(tenant_id, active_channel, user_phone, True)
         human_phone = tenant_cfg.get("human_agent_phone") or ""
         if human_phone:
             alert = (
-                f"🚨 ESCALADO ({active_channel.upper()}) EN {tenant_cfg['company_name'].upper()}\n"
+                f"ESCALADO ({active_channel.upper()}) EN {tenant_cfg['company_name'].upper()}\n"
                 f"Usuario: {customer_name} ({user_phone})\n"
                 f"Mensaje: {text}\n"
-                f"Responde desde tu panel SaaS /inbox"
+                f"Responde desde tu panel en /inbox"
             )
             await send_outbound_message(tenant_id, "whatsapp", human_phone, alert)
 
@@ -336,12 +373,12 @@ async def execute_funnel_step(run: dict) -> None:
                 else f"¡Hola {name}! Gracias por tu interés en {tenant_cfg['company_name']}. ¿En qué podemos ayudarte hoy?"
             )
 
-            await save_message(tenant_id, "whatsapp", phone, name, "🚀 Embudo AI (Paso 1 WA)", msg_text, "sales_inquiry")
+            await save_message(tenant_id, "whatsapp", phone, name, "Embudo Comercial (Paso 1 WA)", msg_text, "sales_inquiry")
             await send_outbound_message(tenant_id, "whatsapp", phone, msg_text)
             await inbox_hub.publish(
                 tenant_id,
                 "inbox.message",
-                {"channel": "whatsapp", "user_phone": phone, "customer_name": name, "sender": "🚀 Embudo AI (Paso 1 WA)", "content": msg_text},
+                {"channel": "whatsapp", "user_phone": phone, "customer_name": name, "sender": "Embudo Comercial (Paso 1 WA)", "content": msg_text},
             )
             log_txt = f"Paso 1 WhatsApp enviado a {phone}"
 
@@ -388,12 +425,12 @@ async def execute_funnel_step(run: dict) -> None:
                 else f"Hola {name}, ¿pudiste revisar nuestra información? Avísame si deseas agendar una breve llamada."
             )
 
-            await save_message(tenant_id, "whatsapp", phone, name, "🚀 Embudo AI (Paso 3 Follow-up)", followup_text, "sales_inquiry")
+            await save_message(tenant_id, "whatsapp", phone, name, "Embudo Comercial (Paso 3 Follow-up)", followup_text, "sales_inquiry")
             await send_outbound_message(tenant_id, "whatsapp", phone, followup_text)
             await inbox_hub.publish(
                 tenant_id,
                 "inbox.message",
-                {"channel": "whatsapp", "user_phone": phone, "customer_name": name, "sender": "🚀 Embudo AI (Paso 3 Follow-up)", "content": followup_text},
+                {"channel": "whatsapp", "user_phone": phone, "customer_name": name, "sender": "Embudo Comercial (Paso 3 Follow-up)", "content": followup_text},
             )
             logs.append(f"Follow-up WA enviado a {phone}")
 
@@ -401,11 +438,11 @@ async def execute_funnel_step(run: dict) -> None:
             sms_base = (run.get("step3_sms_prompt") or "").strip()
             sms_text = sms_base or f"Hola {name}, te escribimos de {tenant_cfg['company_name']}. Revisa tu correo y WhatsApp para continuar."
             _, sms_log = await send_sms_message(phone, sms_text, tenant_cfg=tenant_cfg, client=_http_client)
-            await save_message(tenant_id, "sms", phone, name, "📲 Embudo AI (SMS Rescate)", sms_text, "sales_inquiry")
+            await save_message(tenant_id, "sms", phone, name, "Embudo Comercial (SMS Rescate)", sms_text, "sales_inquiry")
             await inbox_hub.publish(
                 tenant_id,
                 "inbox.message",
-                {"channel": "sms", "user_phone": phone, "customer_name": name, "sender": "📲 Embudo AI (SMS Rescate)", "content": sms_text},
+                {"channel": "sms", "user_phone": phone, "customer_name": name, "sender": "Embudo Comercial (SMS Rescate)", "content": sms_text},
             )
             logs.append(sms_log)
 

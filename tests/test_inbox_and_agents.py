@@ -299,7 +299,8 @@ def test_agents_edit_ui_and_token_preservation(monkeypatch):
         # 1) GET /agents muestra botón Editar y formulario, pero NUNCA expone el token en claro
         r_page = client.get("/agents")
         assert r_page.status_code == 200
-        assert "✏️ Editar" in r_page.text
+        assert 'data-edit-agent="7"' in r_page.text
+        assert "Editar" in r_page.text
         assert 'action="/agents/update"' in r_page.text
         assert "Closer WA Original" in r_page.text
         assert "EAAG_SUPER_SECRET_OLD" not in r_page.text

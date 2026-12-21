@@ -28,3 +28,7 @@ class WidgetChatRequest(BaseModel):
     visitor_id: str
     visitor_name: str = "Visitante Web"
     text: str
+    utm_source: str = ""
+    utm_medium: str = ""
+    utm_campaign: str = ""
+    gclid: str = ""

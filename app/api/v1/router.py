@@ -15,6 +15,7 @@ from fastapi import (
 )
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field
+from app.ads_analyst import fetch_meta_ads_summary
 from app.billing import get_billing_overview
 from app.config import APP_BASE_URL, IS_PRODUCTION
 from app.core.audit import log_audit_event
@@ -373,7 +374,7 @@ async def api_inbox_reply(
     if not text:
         raise HTTPException(status_code=400, detail="El mensaje no puede estar vacío.")
 
-    sender_label = f"🎧 {tenant['user_name']}"
+    sender_label = f"Asesor: {tenant['user_name']}"
     await save_message(tid, ch, phone, "Usuario", sender_label, text, "human_reply")
     await set_ai_paused(tid, ch, phone, True)
     await send_outbound_message(tid, ch, phone, text)
@@ -402,8 +403,8 @@ async def api_inbox_resume(
     ch = payload.channel.strip()[:30]
     phone = payload.user_phone.strip()[:60]
     await set_ai_paused(tid, ch, phone, False)
-    sys_msg = f"Control devuelto a la IA por {tenant['user_name']}."
-    await save_message(tid, ch, phone, "Usuario", "⚙️ Sistema", sys_msg, "system")
+    sys_msg = f"Control devuelto al asistente por {tenant['user_name']}."
+    await save_message(tid, ch, phone, "Usuario", "Sistema", sys_msg, "system")
     await inbox_hub.publish(
         tid,
         "inbox.ai_status",
@@ -424,7 +425,7 @@ async def api_inbox_takeover(
     phone = payload.user_phone.strip()[:60]
     await set_ai_paused(tid, ch, phone, True)
     sys_msg = f"Control humano tomado por {tenant['user_name']}."
-    await save_message(tid, ch, phone, "Usuario", "⚙️ Sistema", sys_msg, "system")
+    await save_message(tid, ch, phone, "Usuario", "Sistema", sys_msg, "system")
     await inbox_hub.publish(
         tid,
         "inbox.ai_status",
@@ -472,6 +473,9 @@ def _build_leads_csv(leads: list[dict[str, Any]]) -> bytes:
             "Responsable_Actual",
             "Asesor_Asignado",
             "Embudo_Activo",
+            "UTM_Source",
+            "UTM_Campaign",
+            "GCLID",
             "Notas",
             "Fecha_Creacion",
         ]
@@ -496,6 +500,9 @@ def _build_leads_csv(leads: list[dict[str, Any]]) -> bytes:
                 _safe_csv_cell(l.get("handler_name")),
                 _safe_csv_cell(l.get("assigned_user_name")),
                 _safe_csv_cell(funnel_txt),
+                _safe_csv_cell(l.get("utm_source")),
+                _safe_csv_cell(l.get("utm_campaign")),
+                _safe_csv_cell(l.get("gclid")),
                 _safe_csv_cell(l.get("notes")),
                 _safe_csv_cell(l.get("created_at")),
             ]
@@ -910,6 +917,19 @@ async def api_knowledge(tenant: dict[str, Any] = Depends(require_api_user)):
             "items": await get_knowledge_docs(tenant["tenant_id"]),
         }
     )
+
+
+@router.get("/api/v1/ads/summary")
+async def api_ads_summary(
+    date_preset: str = Query("yesterday"),
+    tenant: dict[str, Any] = Depends(require_api_permission("agents.manage")),
+):
+    summary = await fetch_meta_ads_summary(
+        ad_account_id=tenant.get("meta_ad_account_id", ""),
+        access_token=tenant.get("ads_access_token", ""),
+        date_preset=date_preset.strip()[:30] or "yesterday",
+    )
+    return {"date_preset": date_preset, "summary": summary}
 
 
 @router.get("/api/v1/billing")

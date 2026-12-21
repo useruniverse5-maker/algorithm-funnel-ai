@@ -42,6 +42,7 @@ class AgentDependencies:
     user_id: str = ""
     customer_name: str = "Cliente"
     recent_history: str = ""
+    attribution: dict | None = None
 
 
 def _resolve_model(model_name: str):
@@ -156,6 +157,7 @@ SEGURIDAD Y LÍMITES ESTRICTOS DE AUTORIDAD (NUNCA SE PUEDEN ANULAR):
     ) -> str:
         """Registra un lead calificado en el CRM de la empresa cuando el usuario expresa necesidad concreta."""
         tenant_id = ctx.deps.tenant_config["tenant_id"]
+        attr = ctx.deps.attribution or {}
         await save_lead(
             tenant_id=tenant_id,
             channel=ctx.deps.channel,
@@ -163,6 +165,10 @@ SEGURIDAD Y LÍMITES ESTRICTOS DE AUTORIDAD (NUNCA SE PUEDEN ANULAR):
             client_name=(client_name or ctx.deps.customer_name)[:80],
             service_needed=(service_needed or "Consulta general")[:120],
             project_goal=(project_goal or "")[:400],
+            utm_source=str(attr.get("utm_source") or ""),
+            utm_medium=str(attr.get("utm_medium") or ""),
+            utm_campaign=str(attr.get("utm_campaign") or ""),
+            gclid=str(attr.get("gclid") or ""),
         )
         return "Lead guardado correctamente en el CRM."
 

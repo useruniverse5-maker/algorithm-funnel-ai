@@ -13,6 +13,7 @@ from app.core.deps import (
 )
 from app.core.permissions import has_permission
 from app.core.quotas import normalize_currency
+from app.ui import UI_ICONS
 from app.modules.inventory.service import (
     create_product,
     list_movements,
@@ -60,9 +61,9 @@ async def inventory_page(
     for p in products:
         price_txt = f"{p['price_cents'] / 100.0:.2f} {p['currency']}"
         low_pill = (
-            '<span class="badge" style="background:rgba(239,68,68,0.18);color:#f87171;">⚠️ Stock bajo</span>'
+            '<span class="badge" style="background:var(--danger-soft);color:var(--danger);">Stock bajo</span>'
             if p["available_qty"] <= p["low_stock_threshold"]
-            else '<span class="badge" style="background:rgba(16,185,129,0.16);color:#10b981;">OK</span>'
+            else '<span class="badge" style="background:var(--brand-soft);color:var(--brand);">Disponible</span>'
         )
         stock_cols = (
             f"<td>{p['stock_qty']}</td><td>{p['reserved_qty']}</td><td><strong>{p['available_qty']}</strong></td>"
@@ -103,29 +104,29 @@ async def inventory_page(
     if can_manage:
         admin_forms = f"""
         <div class="card">
-          <h3 style="margin-top:0;">➕ Nuevo Producto en Catálogo</h3>
+          <h3 style="margin-top:0;display:flex;align-items:center;gap:8px;">{UI_ICONS['plus']}<span>Nuevo producto en catálogo</span></h3>
           <form method="post" action="/inventory/products/create" style="display:flex;gap:10px;flex-wrap:wrap;">
-            <input class="input" name="sku" placeholder="SKU (ej. CAM-NEG-M)" required maxlength="40" style="width:160px;">
-            <input class="input" name="name" placeholder="Nombre del producto" required maxlength="120" style="flex:1;min-width:200px;">
-            <input class="input" type="number" step="0.01" min="0" name="price" placeholder="Precio (ej. 399.00)" required style="width:140px;">
-            <select name="currency" class="select" style="width:95px;">{curr_opts}</select>
-            <input class="input" type="number" min="0" name="initial_stock" value="10" placeholder="Stock inicial" style="width:120px;">
+            <input class="input" name="sku" placeholder="SKU (ej. CAM-NEG-M)" required maxlength="40" style="flex:1;min-width:140px;">
+            <input class="input" name="name" placeholder="Nombre del producto" required maxlength="120" style="flex:2;min-width:200px;">
+            <input class="input" type="number" step="0.01" min="0" name="price" placeholder="Precio (ej. 399.00)" required style="flex:1;min-width:130px;">
+            <select name="currency" class="select" style="width:98px;">{curr_opts}</select>
+            <input class="input" type="number" min="0" name="initial_stock" value="10" placeholder="Stock inicial" style="width:118px;">
             <input class="input" type="number" min="0" name="low_stock_threshold" value="5" placeholder="Alerta mín." style="width:110px;">
-            <button type="submit" class="btn btn-emerald">Guardar Producto</button>
+            <button type="submit" class="btn btn-primary">Guardar producto</button>
           </form>
         </div>
 
         <div class="card">
-          <h3 style="margin-top:0;">📦 Registrar Entrada / Salida Manual (Kardex)</h3>
+          <h3 style="margin-top:0;display:flex;align-items:center;gap:8px;">{UI_ICONS['inventory']}<span>Registrar entrada o salida manual (Kardex)</span></h3>
           <form method="post" action="/inventory/movements/create" style="display:flex;gap:10px;flex-wrap:wrap;">
-            <select name="product_id" class="select" style="flex:1;min-width:220px;" required>{prod_options or '<option value="">Crea un producto primero</option>'}</select>
-            <select name="movement_type" class="select" style="width:210px;">
+            <select name="product_id" class="select" style="flex:2;min-width:220px;" required>{prod_options or '<option value="">Crea un producto primero</option>'}</select>
+            <select name="movement_type" class="select" style="flex:1;min-width:190px;">
               <option value="purchase_in">+ Entrada proveedor</option>
               <option value="return_in">+ Devolución cliente</option>
               <option value="sale_out">- Salida por venta</option>
               <option value="damage_loss">- Merma / Daño</option>
             </select>
-            <input class="input" type="number" min="1" name="quantity" value="1" required style="width:110px;">
+            <input class="input" type="number" min="1" name="quantity" value="1" required style="width:105px;">
             <input class="input" name="note" placeholder="Motivo o factura proveedor" style="flex:1;min-width:180px;">
             <button type="submit" class="btn btn-primary">Registrar</button>
           </form>
@@ -134,14 +135,14 @@ async def inventory_page(
 
     blind_card = f"""
     <div class="card">
-      <h3 style="margin-top:0;">📋 Conteo Físico de Stock (Conteo Ciego)</h3>
+      <h3 style="margin-top:0;display:flex;align-items:center;gap:8px;">{UI_ICONS['table']}<span>Conteo físico de stock (conteo ciego)</span></h3>
       <p style="color:var(--muted);font-size:12.5px;margin-top:0;">
-        Cuenta las cajas reales en bodega e ingresa las cantidades sin ver el stock del sistema. El Dueño o Administrador revisará diferencias antes de ajustar el kardex.
+        Cuenta las existencias reales en bodega e ingresa las cantidades sin ver el stock del sistema. El Dueño o Administrador revisará diferencias antes de ajustar el kardex.
       </p>
       <form method="post" action="/inventory/counts/submit" style="display:flex;flex-direction:column;gap:10px;">
         <input class="input" name="note" placeholder="Nombre de la sesión (ej. Conteo semanal viernes)" required>
         <div style="display:grid;gap:8px;">{blind_inputs or "<span style='color:var(--muted);font-size:13px;'>Sin productos para contar todavía.</span>"}</div>
-        <button type="submit" class="btn btn-primary" style="align-self:flex-start;">Enviar Conteo a Revisión</button>
+        <button type="submit" class="btn btn-primary" style="align-self:flex-start;">Enviar conteo a revisión</button>
       </form>
     </div>
     """
@@ -149,9 +150,9 @@ async def inventory_page(
     counts_html = ""
     for c in counts:
         st_colors = {
-            "pending_approval": ("rgba(245,158,11,0.18)", "#f59e0b", "⏳ Pendiente de aprobación"),
-            "approved": ("rgba(16,185,129,0.18)", "#10b981", "✅ Aprobado"),
-            "rejected": ("rgba(239,68,68,0.18)", "#f87171", "❌ Rechazado"),
+            "pending_approval": ("var(--warning-soft)", "var(--warning)", "Pendiente de aprobación"),
+            "approved": ("var(--brand-soft)", "var(--brand)", "Aprobado"),
+            "rejected": ("var(--danger-soft)", "var(--danger)", "Rechazado"),
         }
         bg, fg, lbl = st_colors.get(c["status"], ("#334155", "#fff", c["status"]))
         items_lines = ""
@@ -176,7 +177,7 @@ async def inventory_page(
               <form method="post" action="/inventory/counts/decision" style="margin:0;">
                 <input type="hidden" name="count_id" value="{c['id']}">
                 <input type="hidden" name="decision" value="approve">
-                <button type="submit" class="btn btn-emerald" style="padding:6px 12px;font-size:12px;">✅ Aprobar y Ajustar Stock</button>
+                <button type="submit" class="btn btn-primary" style="padding:6px 12px;font-size:12px;">{UI_ICONS['check']}<span>Aprobar y ajustar stock</span></button>
               </form>
               <form method="post" action="/inventory/counts/decision" style="margin:0;">
                 <input type="hidden" name="count_id" value="{c['id']}">
@@ -207,36 +208,36 @@ async def inventory_page(
         )
         kardex_card = f"""
         <div class="card">
-          <h3 style="margin-top:0;">🧾 Kardex Inmutable (Últimos movimientos)</h3>
+          <h3 style="margin-top:0;display:flex;align-items:center;gap:8px;">{UI_ICONS['orders']}<span>Kardex inmutable (últimos movimientos)</span></h3>
           {'<div class="table-wrap"><table class="clean"><thead><tr><th>Fecha UTC</th><th>Producto</th><th>Tipo</th><th>Cambio</th><th>Saldo</th><th>Usuario</th><th>Nota</th></tr></thead><tbody>' + m_rows + '</tbody></table></div>' if m_rows else '<p style="color:var(--muted);font-size:13px;margin:0;">Sin movimientos registrados aún.</p>'}
         </div>
         """
 
     body = f"""
-    <h1 style="margin:0 0 8px;font-size:24px;">📦 Inventario, Reservas y Conteo de Stock</h1>
-    <p style="color:var(--muted);font-size:14px;margin-top:0;margin-bottom:18px;">
+    <h1 style="margin:0 0 6px;font-size:24px;">Inventario, reservas y conteo de stock</h1>
+    <p style="color:var(--muted);font-size:13.5px;margin-top:0;margin-bottom:18px;">
       Stock físico, unidades reservadas por órdenes pendientes, kardex inmutable y conteos físicos con aprobación.
     </p>
     {notice_box(saved, "ok")}{notice_box(error, "err")}
 
     <div class="kpi-grid">
-      <div class="kpi-card"><div class="kpi-lbl">Productos Activos</div><div class="kpi-val">{len(products)}</div></div>
-      <div class="kpi-card"><div class="kpi-lbl">Unidades Reservadas</div><div class="kpi-val" style="color:var(--cyan);">{total_reserved}</div></div>
-      <div class="kpi-card"><div class="kpi-lbl">Alertas Stock Bajo</div><div class="kpi-val" style="color:{'#f87171' if low_count else 'var(--accent)'};">{low_count}</div></div>
-      <div class="kpi-card"><div class="kpi-lbl">Conteos Pendientes</div><div class="kpi-val" style="color:#f59e0b;">{sum(1 for c in counts if c['status'] == 'pending_approval')}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">Productos activos</div><div class="kpi-val">{len(products)}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">Unidades reservadas</div><div class="kpi-val" style="color:var(--info);">{total_reserved}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">Alertas stock bajo</div><div class="kpi-val" style="color:{'var(--danger)' if low_count else 'var(--brand)'};">{low_count}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">Conteos pendientes</div><div class="kpi-val" style="color:var(--warning);">{sum(1 for c in counts if c['status'] == 'pending_approval')}</div></div>
     </div>
 
     {admin_forms}
 
     <div class="card">
-      <h3 style="margin-top:0;">Catálogo y Disponibilidad</h3>
+      <h3 style="margin-top:0;">Catálogo y disponibilidad</h3>
       {catalog_table}
     </div>
 
     {blind_card}
 
     <div class="card">
-      <h3 style="margin-top:0;">🔍 Historial de Conteos Físicos</h3>
+      <h3 style="margin-top:0;">Historial de conteos físicos</h3>
       {counts_html or "<p style='color:var(--muted);font-size:13px;margin:0;'>Todavía no se ha enviado ningún conteo.</p>"}
     </div>
 
