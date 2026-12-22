@@ -25,6 +25,7 @@ panel.algorithmsoluciones.com {
         defer
         -Server
         -X-Powered-By
+        -Via
         Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
         X-Content-Type-Options "nosniff"
         Referrer-Policy "strict-origin-when-cross-origin"
@@ -40,5 +41,7 @@ panel.algorithmsoluciones.com {
     reverse_proxy api:8000 {
         header_down -Server
         header_down -X-Powered-By
+        header_down -Content-Security-Policy
+        header_down -X-Frame-Options
     }
 }
