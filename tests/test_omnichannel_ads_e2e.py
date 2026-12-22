@@ -78,6 +78,8 @@ def omni_env():
                 email=f"omni_a_{suffix}@e2e.test",
                 password="Password2026!",
                 plan_tier="agency",
+                subscription_status="active",
+                onboarding_completed=True,
                 full_name="Valentina Directora",
             )
             created_tids.append(tid_a)
@@ -87,6 +89,8 @@ def omni_env():
                 email=f"omni_b_{suffix}@e2e.test",
                 password="Password2026!",
                 plan_tier="agency",
+                subscription_status="active",
+                onboarding_completed=True,
                 full_name="Carlos Beta",
             )
             created_tids.append(tid_b)

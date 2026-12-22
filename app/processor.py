@@ -6,7 +6,7 @@ from app.ads_analyst import sync_lead_to_meta_custom_audience
 from app.agent import AgentDependencies, backup_agent, fallback_agent, support_agent
 from app.channels import fetch_meta_lead_details, send_channel_reply
 from app.config import DEFAULT_PHONE_NUMBER_ID, DEFAULT_WHATSAPP_TOKEN
-from app.core.quotas import evaluate_ai_quota
+from app.core.quotas import evaluate_ai_quota, has_active_subscription, is_superadmin_tenant
 from app.core.realtime import inbox_hub
 from app.database import (
     advance_funnel_run,
@@ -23,6 +23,7 @@ from app.database import (
     save_lead,
     save_message,
     set_db_conversation_paused,
+    tenant_has_superadmin_owner,
     upsert_web_attribution_lead,
 )
 from app.email_service import send_commercial_email
@@ -85,12 +86,26 @@ async def send_outbound_message(
 
 
 async def _is_tenant_allowed_to_run_ai(tenant_cfg: dict) -> tuple[bool, str]:
-    status = (tenant_cfg.get("subscription_status") or "trial").lower()
-    if status in {"canceled", "past_due", "unpaid"}:
+    effective_tenant = dict(tenant_cfg)
+    if not is_superadmin_tenant(effective_tenant):
+        try:
+            if await tenant_has_superadmin_owner(effective_tenant.get("tenant_id", "")):
+                effective_tenant["is_superadmin_tenant"] = True
+        except Exception:
+            pass
+
+    if not has_active_subscription(effective_tenant):
+        return (
+            False,
+            "Plan requerido: tu cuenta está en Modo Exploración. Activa un plan en Pagos y Suscripción (/billing) para habilitar respuestas con IA y canales en vivo.",
+        )
+
+    status = (effective_tenant.get("subscription_status") or "inactive").lower()
+    if status in {"canceled", "past_due", "unpaid"} and not is_superadmin_tenant(effective_tenant):
         return False, "Suscripción pausada por facturación. Actualiza tu plan en /billing."
 
-    used = await get_monthly_usage_count(tenant_cfg["tenant_id"])
-    quota = evaluate_ai_quota(tenant_cfg, used)
+    used = await get_monthly_usage_count(effective_tenant["tenant_id"])
+    quota = evaluate_ai_quota(effective_tenant, used)
     if not quota["allow_ai"]:
         return (
             False,

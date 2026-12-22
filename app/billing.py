@@ -1,24 +1,35 @@
 from datetime import datetime, timezone
 import os
+from urllib.parse import quote
 import stripe
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from app.config import (
     APP_BASE_URL,
     FREE_TRIAL_DAYS,
+    SALES_CONTACT_EMAIL,
+    SALES_WHATSAPP_NUMBER,
     STRIPE_PRICE_AGENCY,
     STRIPE_PRICE_AGENCY_ANNUAL,
     STRIPE_PRICE_GROWTH,
     STRIPE_PRICE_GROWTH_ANNUAL,
     STRIPE_PRICE_STARTER,
     STRIPE_PRICE_STARTER_ANNUAL,
+    STRIPE_PRICE_VIP_SETUP_EUR,
+    STRIPE_PRICE_VIP_SETUP_MXN,
+    STRIPE_PRICE_VIP_SETUP_USD,
     STRIPE_SECRET_KEY,
     STRIPE_WEBHOOK_SECRET,
+    VIP_SETUP_PRICE_EUR,
+    VIP_SETUP_PRICE_MXN,
+    VIP_SETUP_PRICE_USD,
 )
+from app.core.audit import log_audit_event
 from app.core.quotas import CURRENCY_CONFIG, normalize_currency
 from app.database import (
     update_subscription_status_by_sub_id,
     update_tenant_subscription,
+    update_tenant_vip_setup,
 )
 
 stripe.api_key = STRIPE_SECRET_KEY
@@ -35,7 +46,23 @@ FALLBACK_PRICES = {
     ("agency", "annual"): STRIPE_PRICE_AGENCY_ANNUAL or STRIPE_PRICE_AGENCY,
 }
 
+VIP_SETUP_PRICE_IDS = {
+    "USD": STRIPE_PRICE_VIP_SETUP_USD,
+    "MXN": STRIPE_PRICE_VIP_SETUP_MXN,
+    "EUR": STRIPE_PRICE_VIP_SETUP_EUR,
+}
+
+VIP_SETUP_AMOUNTS = {
+    "USD": (VIP_SETUP_PRICE_USD, f"${VIP_SETUP_PRICE_USD:,} USD"),
+    "MXN": (VIP_SETUP_PRICE_MXN, f"${VIP_SETUP_PRICE_MXN:,} MXN"),
+    "EUR": (VIP_SETUP_PRICE_EUR, f"{VIP_SETUP_PRICE_EUR:,} €"),
+}
+
 router = APIRouter()
+
+
+def is_stripe_checkout_ready() -> bool:
+    return bool(STRIPE_SECRET_KEY)
 
 
 def resolve_stripe_price_id(plan_key: str, billing: str, currency: str) -> str:
@@ -49,17 +76,50 @@ def resolve_stripe_price_id(plan_key: str, billing: str, currency: str) -> str:
     return FALLBACK_PRICES.get((plan_key.strip().lower(), billing), "")
 
 
+def resolve_vip_setup_price_id(currency: str) -> str:
+    curr = normalize_currency(currency)
+    return (
+        os.getenv(f"STRIPE_PRICE_VIP_SETUP_{curr}", "").strip()
+        or VIP_SETUP_PRICE_IDS.get(curr, "")
+        or STRIPE_PRICE_VIP_SETUP_USD
+        or STRIPE_PRICE_VIP_SETUP_MXN
+    )
+
+
+def build_sales_whatsapp_url(
+    tenant: dict,
+    subject: str = "Configuración Inicial Llave en Mano ($1,000 USD)",
+) -> str:
+    company = (tenant.get("company_name") or "Mi empresa").strip()
+    email = (tenant.get("user_email") or "").strip()
+    msg = (
+        f"Hola equipo de Algorithm Soluciones, soy de {company} ({email}). "
+        f"Me interesa activar: {subject}. ¿Podemos coordinar?"
+    )
+    if SALES_WHATSAPP_NUMBER:
+        return f"https://wa.me/{SALES_WHATSAPP_NUMBER}?text={quote(msg)}"
+    return (
+        f"mailto:{quote(SALES_CONTACT_EMAIL)}"
+        f"?subject={quote(f'Solicitud {subject} — {company}')}&body={quote(msg)}"
+    )
+
+
 def create_checkout_redirect(
     tenant: dict, plan_key: str, billing: str = "monthly", currency: str | None = None
 ) -> RedirectResponse:
     clean_plan = plan_key.strip().lower()
+    if clean_plan not in {"starter", "growth", "agency"}:
+        return RedirectResponse(url="/billing?error=Plan+seleccionado+inválido", status_code=303)
     clean_bill = "annual" if billing.strip().lower() == "annual" else "monthly"
     clean_curr = normalize_currency(currency or tenant.get("billing_currency"))
     price_id = resolve_stripe_price_id(clean_plan, clean_bill, clean_curr)
 
     if not STRIPE_SECRET_KEY or not price_id:
         return RedirectResponse(
-            url="/billing?error=Los+pagos+en+línea+para+esta+moneda+están+en+activación.+Contacta+a+soporte",
+            url=(
+                f"/billing?assisted=1&req_plan={quote(clean_plan)}"
+                f"&req_billing={quote(clean_bill)}&req_curr={quote(clean_curr)}"
+            ),
             status_code=303,
         )
 
@@ -68,6 +128,7 @@ def create_checkout_redirect(
             "tenant_id": tenant["tenant_id"],
             "plan_tier": clean_plan,
             "billing_currency": clean_curr,
+            "checkout_kind": "subscription",
         }
     }
     if FREE_TRIAL_DAYS > 0 and clean_plan == "growth" and not tenant.get("stripe_customer_id"):
@@ -81,6 +142,7 @@ def create_checkout_redirect(
             "tenant_id": tenant["tenant_id"],
             "plan_tier": clean_plan,
             "billing_currency": clean_curr,
+            "checkout_kind": "subscription",
         },
         "subscription_data": sub_data,
         "allow_promotion_codes": True,
@@ -92,22 +154,80 @@ def create_checkout_redirect(
     else:
         kwargs["customer_email"] = tenant["user_email"]
 
-    session = stripe.checkout.Session.create(**kwargs)
-    return RedirectResponse(url=session.url, status_code=303)
+    try:
+        stripe.api_key = STRIPE_SECRET_KEY
+        session = stripe.checkout.Session.create(**kwargs)
+        return RedirectResponse(url=session.url, status_code=303)
+    except Exception:
+        return RedirectResponse(
+            url=(
+                f"/billing?assisted=1&req_plan={quote(clean_plan)}"
+                f"&req_billing={quote(clean_bill)}&req_curr={quote(clean_curr)}"
+            ),
+            status_code=303,
+        )
+
+
+def create_vip_setup_checkout_redirect(
+    tenant: dict, currency: str = "USD"
+) -> RedirectResponse:
+    clean_curr = normalize_currency(currency)
+    price_id = resolve_vip_setup_price_id(clean_curr)
+
+    if not STRIPE_SECRET_KEY or not price_id:
+        return RedirectResponse(
+            url=f"/billing?assisted=1&req_plan=vip_setup&req_curr={quote(clean_curr)}",
+            status_code=303,
+        )
+
+    kwargs: dict = {
+        "mode": "payment",
+        "line_items": [{"price": price_id, "quantity": 1}],
+        "client_reference_id": tenant["tenant_id"],
+        "metadata": {
+            "tenant_id": tenant["tenant_id"],
+            "checkout_kind": "vip_setup",
+            "billing_currency": clean_curr,
+        },
+        "allow_promotion_codes": True,
+        "success_url": f"{APP_BASE_URL}/billing?saved=Configuración+Inicial+Llave+en+Mano+pagada.+Un+especialista+te+contactará+en+menos+de+24h",
+        "cancel_url": f"{APP_BASE_URL}/billing?saved=Pago+de+configuración+inicial+cancelado",
+    }
+    if tenant.get("stripe_customer_id"):
+        kwargs["customer"] = tenant["stripe_customer_id"]
+    else:
+        kwargs["customer_email"] = tenant["user_email"]
+
+    try:
+        stripe.api_key = STRIPE_SECRET_KEY
+        session = stripe.checkout.Session.create(**kwargs)
+        return RedirectResponse(url=session.url, status_code=303)
+    except Exception:
+        return RedirectResponse(
+            url=f"/billing?assisted=1&req_plan=vip_setup&req_curr={quote(clean_curr)}",
+            status_code=303,
+        )
 
 
 def create_customer_portal_redirect(tenant: dict) -> RedirectResponse:
     customer_id = (tenant.get("stripe_customer_id") or "").strip()
     if not STRIPE_SECRET_KEY or not customer_id:
         return RedirectResponse(
-            url="/billing?saved=Activa+un+plan+primero+para+gestionar+tus+tarjetas+y+facturas",
+            url="/billing?saved=Activa+un+plan+con+tarjeta+primero+para+gestionar+tus+métodos+de+pago+y+facturas",
             status_code=303,
         )
-    portal = stripe.billing_portal.Session.create(
-        customer=customer_id,
-        return_url=f"{APP_BASE_URL}/billing",
-    )
-    return RedirectResponse(url=portal.url, status_code=303)
+    try:
+        stripe.api_key = STRIPE_SECRET_KEY
+        portal = stripe.billing_portal.Session.create(
+            customer=customer_id,
+            return_url=f"{APP_BASE_URL}/billing",
+        )
+        return RedirectResponse(url=portal.url, status_code=303)
+    except Exception:
+        return RedirectResponse(
+            url="/billing?error=No+se+pudo+abrir+el+portal+de+facturación.+Intenta+nuevamente",
+            status_code=303,
+        )
 
 
 def get_billing_overview(tenant: dict) -> dict:
@@ -125,6 +245,7 @@ def get_billing_overview(tenant: dict) -> dict:
     if not STRIPE_SECRET_KEY or not customer_id:
         return info
 
+    stripe.api_key = STRIPE_SECRET_KEY
     info["has_customer"] = True
     try:
         default_pm = ""
@@ -204,17 +325,46 @@ async def stripe_webhook(request: Request, stripe_signature: str | None = Header
 
     etype = event["type"]
     obj = event["data"]["object"]
+    metadata = obj.get("metadata") or {}
 
     if etype == "checkout.session.completed":
-        tenant_id = obj.get("client_reference_id") or obj.get("metadata", {}).get("tenant_id")
-        plan_tier = obj.get("metadata", {}).get("plan_tier", "growth")
-        if tenant_id:
+        tenant_id = obj.get("client_reference_id") or metadata.get("tenant_id")
+        checkout_kind = (metadata.get("checkout_kind") or obj.get("mode") or "subscription").lower()
+        if tenant_id and checkout_kind in {"vip_setup", "payment"}:
+            await update_tenant_vip_setup(
+                tenant_id=tenant_id,
+                vip_setup_status="paid",
+                stripe_customer_id=obj.get("customer") or "",
+                notes=f"Pagado vía Stripe ({metadata.get('billing_currency', 'USD')})",
+            )
+            await log_audit_event(
+                tenant_id,
+                "billing.vip_setup_paid",
+                "stripe",
+                str(obj.get("id") or ""),
+                "stripe_webhook",
+                "tenant",
+                tenant_id,
+                after_data={"vip_setup_status": "paid", "currency": metadata.get("billing_currency", "USD")},
+            )
+        elif tenant_id:
+            plan_tier = metadata.get("plan_tier", "growth")
             await update_tenant_subscription(
                 tenant_id=tenant_id,
                 plan_tier=plan_tier,
-                stripe_customer_id=obj.get("customer", ""),
-                stripe_subscription_id=obj.get("subscription", ""),
+                stripe_customer_id=obj.get("customer") or "",
+                stripe_subscription_id=obj.get("subscription") or "",
                 subscription_status="active",
+            )
+            await log_audit_event(
+                tenant_id,
+                "billing.subscription_activated",
+                "stripe",
+                str(obj.get("id") or ""),
+                "stripe_webhook",
+                "tenant",
+                tenant_id,
+                after_data={"plan_tier": plan_tier, "subscription_status": "active"},
             )
     elif etype == "customer.subscription.updated":
         sub_id = obj.get("id", "")

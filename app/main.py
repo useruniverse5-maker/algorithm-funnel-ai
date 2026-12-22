@@ -34,9 +34,11 @@ from app.auth_helpers import (
 )
 from app.billing import (
     PLAN_LIMITS,
+    build_sales_whatsapp_url,
     create_checkout_redirect,
     create_customer_portal_redirect,
     get_billing_overview,
+    is_stripe_checkout_ready,
     router as billing_router,
 )
 from app.channels import parse_meta_webhook
@@ -51,12 +53,15 @@ from app.config import (
     GOOGLE_CLIENT_ID,
     GOOGLE_CLIENT_SECRET,
     IS_PRODUCTION,
+    SALES_CONTACT_EMAIL,
+    SALES_WHATSAPP_NUMBER,
     VERIFY_TOKEN,
 )
 from app.core.audit import log_audit_event, log_security_event
 from app.core.deps import (
     COOKIE_NAME,
     PermissionDeniedError,
+    SubscriptionRequiredError,
     get_client_ip as _get_client_ip,
     notice_box as _notice_box,
     require_current_tenant,
@@ -74,7 +79,11 @@ from app.core.permissions import (
 from app.core.quotas import (
     evaluate_ai_quota,
     get_currency_catalog,
+    get_effective_plan_spec,
     get_plan_spec,
+    has_active_subscription,
+    is_channel_configured,
+    is_superadmin_tenant,
     normalize_currency,
     normalize_overage_mode,
 )
@@ -86,6 +95,7 @@ from app.database import (
     bump_user_session_version,
     close_db,
     count_active_owners,
+    count_tenant_seats,
     create_agent,
     create_funnel,
     create_team_invite,
@@ -116,6 +126,7 @@ from app.database import (
     set_user_active,
     set_user_role,
     set_webhook_lead_key,
+    tenant_has_superadmin_owner,
     toggle_agent_status,
     toggle_funnel,
     update_agent,
@@ -127,6 +138,10 @@ from app.database import (
     update_user_profile,
 )
 from app.email_service import render_branded_email_html, send_commercial_email
+from app.modules.growth_flows import (
+    render_vip_setup_card,
+    router as growth_flows_router,
+)
 from app.modules.inventory.router import router as inventory_router
 from app.api.v1.router import router as api_v1_router
 from app.core.realtime import inbox_hub
@@ -1040,9 +1055,26 @@ if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 app.include_router(billing_router)
+app.include_router(growth_flows_router)
 app.include_router(inventory_router)
 app.include_router(orders_router)
 app.include_router(api_v1_router)
+
+
+@app.exception_handler(SubscriptionRequiredError)
+async def subscription_required_handler(request: Request, exc: SubscriptionRequiredError):
+    msg = (
+        f"Plan activo requerido para usar {exc.feature_label}. "
+        "Activa tu suscripción o solicita la Configuración Inicial Llave en Mano."
+    )
+    accept = (request.headers.get("accept") or "").lower()
+    if request.url.path.startswith("/api/") or ("application/json" in accept and "text/html" not in accept):
+        return Response(
+            content=json.dumps({"detail": msg, "code": "subscription_required"}, ensure_ascii=False),
+            status_code=402,
+            media_type="application/json",
+        )
+    return RedirectResponse(url=f"/billing?error={quote(msg)}", status_code=303)
 
 
 @app.exception_handler(PermissionDeniedError)
@@ -1281,7 +1313,9 @@ async def login_submit(request: Request, email: str = Form(...), password: str =
     token = _make_session_token(
         user["id"], user["tenant_id"], user["email"], int(user.get("session_version", 1))
     )
-    resp = RedirectResponse(url="/inbox", status_code=303)
+    tenant_row = await get_tenant_by_id(user["tenant_id"])
+    dest = "/inbox" if (tenant_row and tenant_row.get("onboarding_completed")) else "/onboarding"
+    resp = RedirectResponse(url=dest, status_code=303)
     _set_auth_cookie(resp, token)
     return resp
 
@@ -1358,18 +1392,13 @@ async def signup_submit(
         email=email,
         password=password,
         website=website,
-        plan_tier="trial",
+        plan_tier="none",
+        subscription_status="inactive",
+        onboarding_completed=False,
         full_name=full_name,
     )
     token = _make_session_token(user_id, tenant_id, email.strip().lower(), 1)
-    saved_msg = (
-        f"Cuenta+creada+en+prueba+gratuita+de+{FREE_TRIAL_DAYS}+días"
-        if FREE_TRIAL_DAYS > 0
-        else "Cuenta+empresarial+creada+correctamente"
-    )
-    resp = RedirectResponse(
-        url=f"/funnels?saved={saved_msg}", status_code=303
-    )
+    resp = RedirectResponse(url="/onboarding", status_code=303)
     _set_auth_cookie(resp, token)
     return resp
 
@@ -1508,6 +1537,8 @@ async def google_oauth_callback(
                 user.get("avatar_url") or google_pic,
             )
         tenant_id, user_id, sv = user["tenant_id"], user["id"], int(user.get("session_version", 1))
+        tenant_row = await get_tenant_by_id(tenant_id)
+        dest = "/inbox" if (tenant_row and tenant_row.get("onboarding_completed")) else "/onboarding"
     else:
         company_guess = (google_name or email.split("@")[0]).title() + " Workspace"
         tenant_id, user_id = await register_tenant_and_owner(
@@ -1515,14 +1546,17 @@ async def google_oauth_callback(
             email=email,
             password=secrets.token_urlsafe(32),
             auth_provider="google",
-            plan_tier="trial",
+            plan_tier="none",
+            subscription_status="inactive",
+            onboarding_completed=False,
             full_name=google_name,
             avatar_url=google_pic,
         )
         sv = 1
+        dest = "/onboarding"
 
     session_tok = _make_session_token(user_id, tenant_id, email, sv)
-    resp = RedirectResponse(url="/inbox", status_code=303)
+    resp = RedirectResponse(url=dest, status_code=303)
     _set_auth_cookie(resp, session_tok)
     return resp
 
@@ -2061,7 +2095,7 @@ async def team_page(
           <input class="input" type="password" name="temp_password" data-pw-check="teamPwRules" placeholder="Contraseña temporal segura">
           {password_checklist_html("teamPwRules")}
         </div>
-        <button type="submit" class="btn btn-primary" style="align-self:flex-start;">Añadir al equipo</button>
+        <button type="submit" class="btn btn-primary" style="align-self:flex-start;" {'data-paywall-lock="invitar miembros al equipo"' if not has_active_subscription(tenant) else ''}>Añadir al equipo</button>
       </form>
     </div>
 
@@ -2105,6 +2139,15 @@ async def team_create(
     tenant: dict = Depends(require_permission("team.manage_agents")),
 ):
     verify_same_origin(request)
+    if not has_active_subscription(tenant):
+        raise SubscriptionRequiredError(tenant, "invitar o crear miembros de equipo")
+    plan_spec = get_effective_plan_spec(tenant)
+    max_seats = int(plan_spec.get("max_seats", 3))
+    if not is_superadmin_tenant(tenant) and await count_tenant_seats(tenant["tenant_id"]) >= max_seats:
+        return RedirectResponse(
+            url=f"/team?error=Alcanzaste+el+límite+de+{max_seats}+usuarios+de+tu+plan.+Actualiza+en+Pagos+y+Suscripción",
+            status_code=303,
+        )
     allowed_roles = {r for r, _ in assignable_roles_for(tenant["user_role"])}
     clean_role = normalize_role(role)
     if clean_role not in allowed_roles:
@@ -2261,34 +2304,51 @@ async def team_invite_revoke(
 async def billing_page(
     saved: str = Query(""),
     error: str = Query(""),
+    assisted: str = Query(""),
+    req_plan: str = Query(""),
+    req_billing: str = Query(""),
+    req_curr: str = Query(""),
     tenant: dict = Depends(require_permission("billing.manage")),
 ):
-    plan_key = (tenant.get("plan_tier") or "trial").strip().lower()
-    bill_curr = normalize_currency(tenant.get("billing_currency") or tenant.get("default_currency"))
+    plan_key = (tenant.get("plan_tier") or "none").strip().lower()
+    bill_curr = normalize_currency(req_curr or tenant.get("billing_currency") or tenant.get("default_currency"))
     op_curr = normalize_currency(tenant.get("default_currency"))
     tz_val = (tenant.get("timezone") or "America/Mexico_City").strip()
     overage_mode = normalize_overage_mode(tenant.get("overage_mode"))
     allowed_origins = (tenant.get("allowed_widget_origins") or "").strip()
 
     cat = get_currency_catalog(bill_curr)
-    plan_info = get_plan_spec(plan_key, bill_curr)
-    raw_sub_status = (tenant.get("subscription_status") or "trial").strip().lower()
+    is_active_sub = has_active_subscription(tenant)
+    plan_info = get_effective_plan_spec(tenant)
+    raw_sub_status = (tenant.get("subscription_status") or "inactive").strip().lower()
     sub_status_labels = {
-        "trial": f"PRUEBA ({FREE_TRIAL_DAYS} DÍAS)" if FREE_TRIAL_DAYS > 0 else "PENDIENTE DE PLAN",
+        "inactive": "MODO EXPLORACIÓN (SIN PLAN)",
+        "trial": f"PRUEBA ({FREE_TRIAL_DAYS} DÍAS)" if FREE_TRIAL_DAYS > 0 else "MODO EXPLORACIÓN (SIN PLAN)",
         "active": "ACTIVA",
+        "trialing": "ACTIVA (PRUEBA)",
         "past_due": "PAGO PENDIENTE",
         "canceled": "CANCELADA",
         "unpaid": "IMPAGADA",
     }
-    sub_status = sub_status_labels.get(raw_sub_status, raw_sub_status.upper())
+    sub_status = (
+        "SUPERADMIN · ACCESO TOTAL"
+        if is_superadmin_tenant(tenant)
+        else sub_status_labels.get(raw_sub_status, raw_sub_status.upper())
+    )
     used_convs = await get_monthly_usage_count(tenant["tenant_id"])
     quota = evaluate_ai_quota(tenant, used_convs)
     pct_bar = min(100, quota["pct"])
 
     overview = await asyncio.to_thread(get_billing_overview, tenant)
+    stripe_ready = is_stripe_checkout_ready()
 
     quota_alert = ""
-    if quota["exceeded"]:
+    if not is_active_sub:
+        quota_alert = _notice_box(
+            "Tu cuenta está en Modo Exploración (0 respuestas IA). Elige un plan mensual o contrata la Configuración Inicial Llave en Mano para conectar WhatsApp, Instagram, Messenger y activar tu asistente de IA.",
+            "err",
+        )
+    elif quota["exceeded"]:
         if quota["overage_mode"] == "pay_as_you_go":
             quota_alert = _notice_box(
                 f"Superaste tu cuota mensual en {quota['overage_msgs']} respuestas ({quota['overage_blocks_1k']} bloque(s) de 1,000 a {quota['overage_price_label']}). Tu IA sigue operando sin cortes.",
@@ -2304,6 +2364,51 @@ async def billing_page(
             f"Llevas el {quota['pct']}% de tus respuestas IA incluidas este mes ({quota['used']} / {quota['limit']}).",
             "err",
         )
+
+    assisted_card = ""
+    if assisted == "1" or not stripe_ready:
+        default_req = req_plan if req_plan in {"starter", "growth", "agency", "vip_setup"} else "growth"
+        req_labels = {
+            "starter": f"Plan Starter ({cat['plans']['starter']['monthly_price']}/mes)",
+            "growth": f"Plan Growth ({cat['plans']['growth']['monthly_price']}/mes)",
+            "agency": f"Plan Agency / Scale ({cat['plans']['agency']['monthly_price']}/mes)",
+            "vip_setup": "Configuración Inicial Llave en Mano ($1,000 USD / equivalente MXN)",
+        }
+        wa_assisted_url = build_sales_whatsapp_url(
+            tenant, req_labels.get(default_req, "Activación de plan")
+        )
+        wa_assisted_lbl = (
+            "Activar ahora por WhatsApp"
+            if SALES_WHATSAPP_NUMBER
+            else f"Escribir a {SALES_CONTACT_EMAIL}"
+        )
+        assisted_opts = "".join(
+            f'<option value="{k}"{" selected" if default_req == k else ""}>{html.escape(v)}</option>'
+            for k, v in req_labels.items()
+        )
+        assisted_card = f"""
+        <div class="card" style="border-color:var(--brand-border);background:linear-gradient(135deg,var(--card),var(--brand-soft));">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:12px;">
+            <div>
+              <span class="badge" style="background:var(--brand-soft);color:var(--brand);margin-bottom:6px;">Activación inmediata / Transferencia o Pago Asistido</span>
+              <h3 style="margin:0 0 4px;">Activa tu cuenta hoy con un especialista</h3>
+              <p style="margin:0;font-size:13px;color:var(--muted);">
+                {'El pago automático con tarjeta para esta selección está en activación. ' if assisted == '1' or not stripe_ready else ''}
+                Solicita tu enlace de pago o activación por transferencia/SPEI y habilitamos tu suscripción en minutos.
+              </p>
+            </div>
+            <a href="{html.escape(wa_assisted_url, quote=True)}" target="_blank" rel="noopener" class="btn btn-primary">{html.escape(wa_assisted_lbl)}</a>
+          </div>
+          <form method="post" action="/billing/request-activation" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;">
+            <select name="requested_item" class="select" style="flex:1;min-width:220px;">{assisted_opts}</select>
+            <input type="hidden" name="currency" value="{bill_curr}">
+            <input class="input" name="notes" placeholder="Opcional: horario de contacto o método de pago preferido (tarjeta / SPEI)" maxlength="300" style="flex:2;min-width:220px;">
+            <button type="submit" class="btn btn-ghost">Enviar solicitud por correo</button>
+          </form>
+        </div>
+        """
+
+    vip_setup_html = render_vip_setup_card(tenant, default_currency="USD" if bill_curr == "USD" else bill_curr)
 
     cards_html = ""
     if overview["cards"]:
@@ -2399,14 +2504,17 @@ async def billing_page(
         <button type="submit" class="btn btn-ghost">{UI_ICONS["billing"]}<span>Portal de facturación</span></button>
       </form>
     </div>
-    {_notice_box(saved, "ok")}{_notice_box(error, "err")}{_notice_box(overview.get("error", ""), "err")}{quota_alert}
+    {_notice_box(saved, "ok")}{_notice_box(error, "err")}{_notice_box(overview.get("error", ""), "err")}{quota_alert}{assisted_card}
 
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
         <div>
           <div style="font-size:11.5px;color:var(--muted);font-weight:700;text-transform:uppercase;">Suscripción actual ({html.escape(bill_curr)})</div>
           <div style="font-size:20px;font-weight:700;margin-top:4px;font-family:var(--font-display);">{html.escape(plan_info['label'])}</div>
-          <div style="font-size:12.5px;color:var(--muted);margin-top:4px;">Estado: <span class="badge" style="background:var(--brand-soft);color:var(--brand);">{html.escape(sub_status)}</span>{renew_note}</div>
+          <div style="font-size:12.5px;color:var(--muted);margin-top:4px;">Estado: <span class="badge" style="background:{'var(--brand-soft)' if is_active_sub else 'var(--warning-soft)'};color:{'var(--brand)' if is_active_sub else 'var(--warning)'};">{html.escape(sub_status)}</span>{renew_note}</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:6px;">
+            Límites incluidos: <strong>{plan_info.get('max_agents', 0)}</strong> canales · <strong>{plan_info.get('max_seats', 1)}</strong> usuarios · <strong>{plan_info.get('max_funnels', 0)}</strong> embudos · <strong>{quota['limit']}</strong> resp. IA/mes
+          </div>
         </div>
         <div style="text-align:right;min-width:210px;">
           <div style="font-size:12px;color:var(--muted);margin-bottom:5px;" class="tabular">Uso mensual automatizado: <strong>{quota['used']} / {quota['limit']} ({quota['pct']}%)</strong></div>
@@ -2415,6 +2523,16 @@ async def billing_page(
           </div>
           <div style="font-size:11px;color:var(--muted);margin-top:4px;">Excedente extra: {html.escape(quota['overage_price_label'])} por cada 1,000 respuestas</div>
         </div>
+      </div>
+    </div>
+
+    {vip_setup_html}
+
+    <div class="card">
+      <h3 style="margin-top:0;">Planes de suscripción en {html.escape(bill_curr)}</h3>
+      <div class="plan-grid">{plan_cards_html}</div>
+      <div style="margin-top:12px;font-size:12.5px;color:var(--muted);">
+        ¿Tu empresa supera las 25,000 conversaciones al mes? Contáctanos para activar el <strong>Plan Enterprise</strong> con cuota dedicada.
       </div>
     </div>
 
@@ -2465,14 +2583,6 @@ async def billing_page(
     <div class="card">
       <h3 style="margin-top:0;">Tarjetas guardadas</h3>
       {cards_html}
-    </div>
-
-    <div class="card">
-      <h3 style="margin-top:0;">Planes disponibles en {html.escape(bill_curr)}</h3>
-      <div class="plan-grid">{plan_cards_html}</div>
-      <div style="margin-top:12px;font-size:12.5px;color:var(--muted);">
-        ¿Tu empresa supera las 25,000 conversaciones al mes? Contáctanos para activar el <strong>Plan Enterprise</strong> con cuota dedicada.
-      </div>
     </div>
 
     <div class="card">
@@ -2638,6 +2748,9 @@ async def shopify_store_webhook(
         raise HTTPException(status_code=404, detail="Tenant not found")
     if not verify_shopify_hmac(raw_body, x_shopify_hmac_sha256, tenant.get("shopify_webhook_secret", "")):
         raise HTTPException(status_code=401, detail="Invalid Shopify HMAC signature")
+    is_sub_ok = has_active_subscription(tenant) or await tenant_has_superadmin_owner(tenant_id)
+    if not is_sub_ok:
+        raise HTTPException(status_code=402, detail="Active subscription required")
 
     data = await request.json()
     customer = data.get("customer") or {}
@@ -2660,6 +2773,8 @@ async def _ingest_google_ads_lead(tenant: dict, data: dict, query_key: str = "")
     expected_key = (tenant.get("webhook_lead_key") or "").strip()
     if not expected_key:
         raise HTTPException(status_code=403, detail="Lead webhook key not initialized")
+    if not (has_active_subscription(tenant) or await tenant_has_superadmin_owner(tenant.get("tenant_id", ""))):
+        raise HTTPException(status_code=402, detail="Active subscription required")
 
     provided_key = str(data.get("google_key") or query_key or "")
     if not provided_key or not secrets.compare_digest(provided_key, expected_key):
@@ -2792,6 +2907,8 @@ async def google_ads_and_web_form_webhook(
     expected_key = (tenant.get("webhook_lead_key") or "").strip()
     if not expected_key:
         raise HTTPException(status_code=403, detail="Lead webhook key not initialized")
+    if not (has_active_subscription(tenant) or await tenant_has_superadmin_owner(tenant.get("tenant_id", ""))):
+        raise HTTPException(status_code=402, detail="Active subscription required")
 
     data = await request.json()
     if "user_column_data" in data:
@@ -2800,6 +2917,8 @@ async def google_ads_and_web_form_webhook(
     provided_key = str(key or data.get("api_key") or request.headers.get("x-lead-key") or "")
     if not secrets.compare_digest(provided_key, expected_key):
         raise HTTPException(status_code=401, detail="Invalid form webhook key")
+    if not (has_active_subscription(tenant) or await tenant_has_superadmin_owner(tenant_id)):
+        raise HTTPException(status_code=402, detail="Active subscription required")
     name = str(data.get("name") or data.get("nombre") or "Lead Formulario Web")[:80]
     phone = str(data.get("phone") or data.get("telefono") or data.get("whatsapp") or "")[:30]
     email = str(data.get("email") or data.get("correo") or "")[:120]
@@ -2993,6 +3112,20 @@ async def omnichannel_inbox(tenant: dict = Depends(require_permission("inbox.ope
         </div>
         """
 
+    is_active_sub = has_active_subscription(tenant)
+    configured_channels_count = sum(1 for a in agents if is_channel_configured(a, tenant))
+    empty_inbox_cta = (
+        '<div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:16px;">'
+        '<a href="/billing" class="btn btn-primary">Activar plan y encender IA</a>'
+        '<a href="/billing#vip-setup" class="btn btn-ghost">Configuración Llave en Mano ($1,000 USD)</a>'
+        '</div>'
+        if not is_active_sub
+        else (
+            '<div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:16px;">'
+            '<a href="/agents" class="btn btn-primary">Conectar WhatsApp, Instagram o Messenger</a>'
+            '</div>'
+        )
+    )
     inbox_body = (
         f"""
         <div id="ibxCtxBackdrop" class="ctx-backdrop" aria-hidden="true"></div>
@@ -3023,10 +3156,18 @@ async def omnichannel_inbox(tenant: dict = Depends(require_permission("inbox.ope
         </div>
         """
         if conversations
-        else '<div class="card" style="text-align:center;padding:48px 24px;"><h3 style="margin:0 0 8px;">Tu bandeja omnicanal está lista</h3><p style="color:var(--muted);font-size:14px;margin:0;">Cuando lleguen conversaciones aparecerán aquí.</p></div>'
+        else f'<div class="card" style="text-align:center;padding:48px 24px;"><h3 style="margin:0 0 8px;">Tu bandeja omnicanal está lista</h3><p style="color:var(--muted);font-size:14px;margin:0;">Cuando conectes tus canales y lleguen conversaciones de clientes aparecerán aquí en tiempo real.</p>{empty_inbox_cta}</div>'
     )
 
-    sim_btn = f'<button type="button" id="toggleSimBtn" class="btn btn-primary">{UI_ICONS["sliders"]}<span>Simulador</span></button>' if can_sim else ""
+    sim_btn = (
+        (
+            f'<button type="button" id="toggleSimBtn" class="btn btn-primary">{UI_ICONS["sliders"]}<span>Simulador</span></button>'
+            if is_active_sub
+            else f'<button type="button" class="btn btn-primary" data-paywall-lock="el Simulador con IA">{UI_ICONS["lock"]}<span>Simulador</span></button>'
+        )
+        if can_sim
+        else ""
+    )
     sim_box = (
         f"""
         <div id="simPanel" class="card sim-panel">
@@ -3039,7 +3180,7 @@ async def omnichannel_inbox(tenant: dict = Depends(require_permission("inbox.ope
           </form>
         </div>
         """
-        if can_sim
+        if (can_sim and is_active_sub)
         else ""
     )
 
@@ -3074,7 +3215,7 @@ async def omnichannel_inbox(tenant: dict = Depends(require_permission("inbox.ope
       <div class="kpi-card"><div class="kpi-lbl">Conversaciones</div><div class="kpi-val" id="kpiConvs">{len(conversations)}</div></div>
       <div class="kpi-card"><div class="kpi-lbl">En control humano</div><div class="kpi-val" id="kpiEscalated" style="color:{'var(--danger)' if escalated_count else 'var(--brand)'};">{escalated_count}</div></div>
       <div class="kpi-card"><div class="kpi-lbl">Leads en CRM</div><div class="kpi-val" id="kpiLeads" style="color:var(--info);">{len(leads)}</div></div>
-      <div class="kpi-card"><div class="kpi-lbl">Canales activos</div><div class="kpi-val" id="kpiAgents" style="color:var(--brand);">{sum(1 for a in agents if a['is_active'])}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">Canales activos</div><div class="kpi-val" id="kpiAgents" style="color:var(--brand);">{configured_channels_count}</div></div>
     </div>
     {sim_box}{inbox_body}{lead_drawer_html}{INBOX_JS}
     """
@@ -3097,6 +3238,8 @@ async def inbox_simulate(
     tenant: dict = Depends(require_permission("inbox.simulate")),
 ):
     verify_same_origin(request)
+    if not has_active_subscription(tenant):
+        raise SubscriptionRequiredError(tenant, "el Simulador con IA")
     clean_phone, clean_text = user_phone.strip()[:40], text.strip()[:MAX_MESSAGE_CHARS]
     bucket = int(time.time() // 15)
     auto_id = "sim." + hashlib.sha256(
@@ -4005,6 +4148,8 @@ async def funnels_page(
         for r in runs
     ) or "<p style='color:var(--muted);font-size:13px;'>Aún no se ha disparado ningún embudo.</p>"
 
+    is_active_sub = has_active_subscription(tenant)
+    lock_funnel_attr = ' data-paywall-lock="los Embudos Automatizados"' if not is_active_sub else ""
     body = f"""
     <h1 style="margin:0 0 6px;font-size:24px;">Embudos comerciales automatizados</h1>
     <p style="color:var(--muted);font-size:13.5px;margin-top:0;margin-bottom:20px;">Meta Lead Ads, Google Ads, formularios web y Shopify con seguimiento en WhatsApp, correo corporativo y SMS.</p>
@@ -4024,7 +4169,7 @@ async def funnels_page(
         <input class="input" name="prospect_phone" value="+524421112233" style="flex:1;min-width:140px;">
         <input class="input" name="prospect_email" value="andrea@ejemplo.com" style="flex:1;min-width:160px;">
         <input class="input" name="context_data" value="Interesada en campaña Ads + Tienda Online" style="flex:2;min-width:190px;">
-        <button type="submit" class="btn btn-primary">Disparar embudo</button>
+        <button type="submit" class="btn btn-primary"{lock_funnel_attr}>Disparar embudo</button>
       </form>
     </div>
 
@@ -4054,12 +4199,12 @@ async def funnels_page(
         <label style="font-size:13px;display:flex;align-items:center;gap:8px;"><input type="checkbox" name="step3_send_sms" value="1"> Activar SMS de respaldo (Twilio) en Paso 3</label>
         <input class="input" name="step3_sms_prompt" maxlength="260" placeholder="Texto breve del SMS de respaldo">
         <label style="font-size:13px;color:var(--muted);display:flex;align-items:center;gap:8px;"><input type="checkbox" name="sync_meta_retargeting" value="1" checked> Sincronizar con Público Personalizado Meta Ads</label>
-        <button type="submit" class="btn btn-primary" style="align-self:flex-start;">Guardar embudo</button>
+        <button type="submit" class="btn btn-primary" style="align-self:flex-start;"{lock_funnel_attr}>Guardar embudo</button>
       </form>
     </div>
 
     <h3 style="font-size:16px;margin-bottom:12px;">Tus embudos</h3>
-    {funnels_html}
+    {funnels_html or "<div class='card' style='color:var(--muted);font-size:13.5px;'>Aún no tienes embudos creados. Activa un plan y crea tu primer embudo automático para dar seguimiento por WhatsApp y correo.</div>"}
     <div class="card"><h3 style="margin-top:0;font-size:16px;">Ejecuciones recientes</h3>{runs_html}</div>
     """
     return _shell(tenant, "funnels", "Embudos de Venta", body)
@@ -4082,6 +4227,16 @@ async def funnels_create(
     tenant: dict = Depends(require_permission("funnels.manage")),
 ):
     verify_same_origin(request)
+    if not has_active_subscription(tenant):
+        raise SubscriptionRequiredError(tenant, "los Embudos Automatizados")
+    plan_spec = get_effective_plan_spec(tenant)
+    max_funnels = int(plan_spec.get("max_funnels", 2))
+    existing_funnels = await list_funnels(tenant["tenant_id"])
+    if not is_superadmin_tenant(tenant) and len(existing_funnels) >= max_funnels:
+        return RedirectResponse(
+            url=f"/funnels?saved={quote(f'Alcanzaste el límite de {max_funnels} embudos de tu plan. Actualiza en /billing')}",
+            status_code=303,
+        )
     await create_funnel(
         tenant["tenant_id"], funnel_name, trigger_event, step1_wa_prompt, step2_delay_mins,
         step2_email_subject, step2_email_prompt, step3_delay_mins, step3_wa_prompt,
@@ -4095,6 +4250,8 @@ async def funnels_toggle(
     request: Request, funnel_id: int = Form(...), tenant: dict = Depends(require_permission("funnels.manage"))
 ):
     verify_same_origin(request)
+    if not has_active_subscription(tenant):
+        raise SubscriptionRequiredError(tenant, "los Embudos Automatizados")
     await toggle_funnel(tenant["tenant_id"], funnel_id)
     return RedirectResponse(url="/funnels", status_code=303)
 
@@ -4110,6 +4267,8 @@ async def funnels_test_trigger(
     tenant: dict = Depends(require_permission("funnels.manage")),
 ):
     verify_same_origin(request)
+    if not has_active_subscription(tenant):
+        raise SubscriptionRequiredError(tenant, "disparar Embudos Automatizados")
     await save_lead(tenant["tenant_id"], trigger_event, prospect_phone or prospect_email or "demo", prospect_name, trigger_event, context_data)
     await enqueue_funnel_runs_for_trigger(tenant["tenant_id"], trigger_event, prospect_name, prospect_phone, prospect_email, context_data)
     return RedirectResponse(url="/funnels?saved=Embudo+disparado", status_code=303)
@@ -4124,7 +4283,9 @@ async def agents_page(
     tenant: dict = Depends(require_permission("agents.manage")),
 ):
     agents = await list_tenant_agents(tenant["tenant_id"])
-    plan_info = PLAN_LIMITS.get(tenant.get("plan_tier", "trial"), PLAN_LIMITS["trial"])
+    is_active_sub = has_active_subscription(tenant)
+    plan_info = get_effective_plan_spec(tenant)
+    configured_count = sum(1 for a in agents if is_channel_configured(a, tenant))
     base_url = _base_url(request)
     widget_code = f'<script src="{base_url}/widget.js?tenant={tenant["tenant_id"]}" async></script>'
     meta_webhook_url = f"{base_url}/webhook"
@@ -4153,13 +4314,19 @@ async def agents_page(
             else "Token permanente de Meta / Página / IG (cifrado AES-256)"
         )
         id_lbl = acct_labels.get(a["channel"], "Phone Number ID / Page ID / IG Business ID")
+        is_cfg = is_channel_configured(a, tenant)
+        status_txt = (
+            "Conectado y activo"
+            if is_cfg
+            else ("Pendiente de conexión" if a["is_active"] else "Pausado")
+        )
         cards += f"""
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
             <div style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;">
               <span class="badge" style="background:{ch_bg};color:{ch_fg};">{html.escape(ch_label)}</span>
               <strong style="font-size:15.5px;">{html.escape(a['agent_name'])}</strong>
-              <span style="font-size:12px;color:var(--muted);">({'Activo' if a['is_active'] else 'Pausado'} · ID: {html.escape(a['channel_account_id'] or 'Sin ID')})</span>
+              <span style="font-size:12px;color:var(--muted);">({status_txt} · ID: {html.escape(a['channel_account_id'] or 'Sin configurar')})</span>
               {tok_badge}
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -4251,7 +4418,7 @@ async def agents_page(
         <h1 style="margin:0;font-size:24px;">Canales y asistentes</h1>
         <div style="font-size:13px;color:var(--muted);">Conecta WhatsApp, Instagram DM, Facebook Messenger y Chat Web con credenciales cifradas AES-256.</div>
       </div>
-      <span class="badge" style="background:var(--brand-soft);color:var(--brand);">{len(agents)} / {plan_info['max_agents']} configurados</span>
+      <span class="badge" style="background:var(--brand-soft);color:var(--brand);">{configured_count} activos / {plan_info['max_agents']} permitidos</span>
     </div>
     {_notice_box(saved, "ok")}{_notice_box(error, "err")}
 
@@ -4274,7 +4441,7 @@ async def agents_page(
           <input class="input" id="createAgentToken" type="password" name="access_token" placeholder="Token permanente de Meta / Página / IG (cifrado AES-256)" style="flex:1;min-width:220px;">
         </div>
         <textarea class="textarea" name="system_instructions" rows="3" required maxlength="2000" placeholder="Instrucciones comerciales, tono y reglas de atención..."></textarea>
-        <button type="submit" class="btn btn-primary" style="align-self:flex-start;">Crear asistente</button>
+        <button type="submit" class="btn btn-primary" style="align-self:flex-start;" {'data-paywall-lock="conectar canales oficiales en vivo"' if not is_active_sub else ''}>Crear asistente</button>
       </form>
     </div>
 
@@ -4307,10 +4474,12 @@ async def agents_create(
     tenant: dict = Depends(require_permission("agents.manage")),
 ):
     verify_same_origin(request)
+    if not has_active_subscription(tenant):
+        raise SubscriptionRequiredError(tenant, "conectar canales oficiales en vivo")
     existing = await list_tenant_agents(tenant["tenant_id"])
-    plan_info = PLAN_LIMITS.get(tenant.get("plan_tier", "trial"), PLAN_LIMITS["trial"])
-    if len(existing) >= plan_info["max_agents"]:
-        return RedirectResponse(url="/agents?error=Límite+de+agentes+alcanzado+para+tu+plan", status_code=303)
+    plan_info = get_effective_plan_spec(tenant)
+    if not is_superadmin_tenant(tenant) and len(existing) >= int(plan_info["max_agents"]):
+        return RedirectResponse(url="/agents?error=Límite+de+canales+alcanzado+para+tu+plan", status_code=303)
     try:
         await create_agent(tenant["tenant_id"], agent_name, channel, channel_account_id, access_token, system_instructions)
     except asyncpg.UniqueViolationError:
@@ -4348,6 +4517,8 @@ async def agents_update(
     tenant: dict = Depends(require_permission("agents.manage")),
 ):
     verify_same_origin(request)
+    if not has_active_subscription(tenant):
+        raise SubscriptionRequiredError(tenant, "editar o conectar canales en vivo")
     if not agent_name.strip() or not system_instructions.strip():
         return RedirectResponse(
             url="/agents?error=El+nombre+y+las+instrucciones+comerciales+son+obligatorios",
@@ -4392,6 +4563,8 @@ async def agents_toggle(
     request: Request, agent_id: int = Form(...), tenant: dict = Depends(require_permission("agents.manage"))
 ):
     verify_same_origin(request)
+    if not has_active_subscription(tenant):
+        raise SubscriptionRequiredError(tenant, "activar o pausar canales en vivo")
     await toggle_agent_status(tenant["tenant_id"], agent_id)
     await log_audit_event(
         tenant["tenant_id"],
@@ -4773,6 +4946,12 @@ async def widget_chat_endpoint(request: Request, req: WidgetChatRequest):
     tenant = await get_tenant_by_id(tid)
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found")
+
+    if not (has_active_subscription(tenant) or await tenant_has_superadmin_owner(tid)):
+        raise HTTPException(
+            status_code=402,
+            detail="El asistente web requiere un plan activo. Contacta al administrador de esta empresa.",
+        )
 
     origin = request.headers.get("origin") or request.headers.get("referer") or ""
     if not is_widget_origin_allowed(origin, tenant.get("allowed_widget_origins", "")):

@@ -97,7 +97,23 @@ async def init_db() -> None:
                         ALTER TABLE tenants ADD COLUMN IF NOT EXISTS webhook_lead_key TEXT NOT NULL DEFAULT '';
                         ALTER TABLE tenants ADD COLUMN IF NOT EXISTS stripe_customer_id TEXT NOT NULL DEFAULT '';
                         ALTER TABLE tenants ADD COLUMN IF NOT EXISTS stripe_subscription_id TEXT NOT NULL DEFAULT '';
-                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS subscription_status TEXT NOT NULL DEFAULT 'trial';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS subscription_status TEXT NOT NULL DEFAULT 'inactive';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS onboarding_completed BOOLEAN NOT NULL DEFAULT FALSE;
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS industry TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS country TEXT NOT NULL DEFAULT 'MX';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS contact_phone TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS team_size TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS primary_goal TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS vip_setup_status TEXT NOT NULL DEFAULT 'none';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS vip_setup_paid_at TIMESTAMPTZ;
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS vip_setup_notes TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS default_currency CHAR(3) NOT NULL DEFAULT 'MXN';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS billing_currency CHAR(3) NOT NULL DEFAULT 'MXN';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT 'America/Mexico_City';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS overage_mode TEXT NOT NULL DEFAULT 'pay_as_you_go';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS monthly_quota_override INTEGER;
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS allowed_widget_origins TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS quota_alert_sent_month TEXT NOT NULL DEFAULT '';
 
                         UPDATE tenants
                         SET webhook_lead_key = md5(random()::text || clock_timestamp()::text || tenant_id)
@@ -113,12 +129,16 @@ async def init_db() -> None:
                             full_name TEXT NOT NULL DEFAULT '',
                             avatar_url TEXT NOT NULL DEFAULT '',
                             is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                            is_superadmin BOOLEAN NOT NULL DEFAULT FALSE,
+                            session_version INTEGER NOT NULL DEFAULT 1,
                             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                         );
                         ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider TEXT NOT NULL DEFAULT 'local';
                         ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name TEXT NOT NULL DEFAULT '';
                         ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT NOT NULL DEFAULT '';
                         ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+                        ALTER TABLE users ADD COLUMN IF NOT EXISTS is_superadmin BOOLEAN NOT NULL DEFAULT FALSE;
+                        ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 1;
                         UPDATE users SET role = 'owner' WHERE role IS NULL OR role = '';
 
                         CREATE TABLE IF NOT EXISTS team_invites (
@@ -268,8 +288,9 @@ async def init_db() -> None:
                             INSERT INTO tenants (
                                 tenant_id, company_name, website, call_slots,
                                 escalation_rules, human_agent_phone, webhook_lead_key,
-                                email_cta_text, email_cta_url, email_signature, plan_tier
-                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'agency');
+                                email_cta_text, email_cta_url, email_signature, plan_tier,
+                                subscription_status, onboarding_completed
+                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'agency', 'active', TRUE);
                             """,
                             "algorithm",
                             "Algorithm Soluciones",
@@ -351,15 +372,21 @@ async def register_tenant_and_owner(
     password: str,
     website: str = "",
     auth_provider: str = "local",
-    plan_tier: str = "trial",
+    plan_tier: str = "none",
     full_name: str = "",
     avatar_url: str = "",
+    onboarding_completed: bool = False,
+    subscription_status: str = "",
 ) -> tuple[str, int]:
     clean_email = email.strip().lower()
     tenant_id = _slugify(company_name)
     pwd_hash = hash_password(password)
     lead_key = secrets.token_hex(16)
-    safe_plan = plan_tier if plan_tier in {"trial", "starter", "growth", "agency"} else "trial"
+    safe_plan = plan_tier if plan_tier in {"none", "trial", "starter", "growth", "agency"} else "none"
+    if subscription_status:
+        safe_sub_status = subscription_status[:30]
+    else:
+        safe_sub_status = "inactive" if safe_plan in {"none", "trial"} else "inactive"
     display_name = (full_name.strip() or clean_email.split("@")[0].title())[:80]
     safe_av = safe_avatar_src(avatar_url)
 
@@ -369,14 +396,16 @@ async def register_tenant_and_owner(
                 """
                 INSERT INTO tenants (
                     tenant_id, company_name, website, webhook_lead_key,
-                    plan_tier, subscription_status, email_signature
-                ) VALUES ($1, $2, $3, $4, $5, 'trial', $6);
+                    plan_tier, subscription_status, onboarding_completed, email_signature
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8);
                 """,
                 tenant_id,
                 company_name.strip()[:80],
                 safe_http_url(website) or website.strip()[:120],
                 lead_key,
                 safe_plan,
+                safe_sub_status,
+                bool(onboarding_completed),
                 f"Atentamente,\nEquipo {company_name.strip()[:60]}",
             )
             user_id = await conn.fetchval(
@@ -392,39 +421,6 @@ async def register_tenant_and_owner(
                 display_name,
                 safe_av,
             )
-            await conn.execute(
-                """
-                INSERT INTO agents (tenant_id, agent_name, channel, system_instructions)
-                VALUES
-                ($1, 'Asistente Comercial WhatsApp', 'whatsapp', 'Atiende prospectos con amabilidad, resuelve dudas usando la base de conocimiento y guarda leads en el CRM.'),
-                ($1, 'Agente Seguimiento Email', 'email_agent', 'Envía correos personalizados de seguimiento y cierre comercial.');
-                """,
-                tenant_id,
-            )
-            await conn.execute(
-                """
-                INSERT INTO funnels (
-                    tenant_id, funnel_name, trigger_event, step1_wa_prompt,
-                    step2_delay_mins, step2_email_subject, step2_email_prompt,
-                    step3_delay_mins, step3_wa_prompt, step3_send_sms, step3_sms_prompt,
-                    sync_meta_retargeting
-                ) VALUES (
-                    $1,
-                    'Embudo Captación Ads + Shopify',
-                    'meta_lead_ad',
-                    'Saluda al nuevo prospecto por WhatsApp, confirma que recibimos su solicitud y hazle una pregunta clave para calificar su necesidad.',
-                    60,
-                    'Información solicitada — Seguimiento',
-                    'Envía un correo cordial resumiendo nuestras soluciones y proponiendo agendar una breve llamada.',
-                    1440,
-                    'Envía un recordatorio breve por WhatsApp retomando la conversación de ayer.',
-                    FALSE,
-                    'Hola, te enviamos por WhatsApp y correo la información que solicitaste. ¿Deseas que reservemos un espacio?',
-                    TRUE
-                );
-                """,
-                tenant_id,
-            )
     return tenant_id, int(user_id)
 
 
@@ -433,7 +429,7 @@ async def get_user_by_email(email: str) -> Optional[dict]:
         row = await conn.fetchrow(
             """
             SELECT id, email, password_hash, tenant_id, role, auth_provider,
-                   full_name, avatar_url, is_active, session_version
+                   full_name, avatar_url, is_active, is_superadmin, session_version
             FROM users WHERE email = $1;
             """,
             email.strip().lower(),
@@ -446,7 +442,7 @@ async def get_user_by_id(user_id: int) -> Optional[dict]:
         row = await conn.fetchrow(
             """
             SELECT id, email, password_hash, tenant_id, role, auth_provider,
-                   full_name, avatar_url, is_active, session_version
+                   full_name, avatar_url, is_active, is_superadmin, session_version
             FROM users WHERE id = $1;
             """,
             user_id,
@@ -757,7 +753,8 @@ async def update_tenant_subscription(
     stripe_subscription_id: str,
     subscription_status: str,
 ) -> None:
-    safe_plan = plan_tier if plan_tier in {"trial", "starter", "growth", "agency"} else "trial"
+    safe_plan = plan_tier if plan_tier in {"none", "trial", "starter", "growth", "agency"} else "none"
+    safe_status = subscription_status[:30]
     async with _pool.acquire() as conn:
         await conn.execute(
             """
@@ -765,14 +762,194 @@ async def update_tenant_subscription(
                 plan_tier = $2,
                 stripe_customer_id = COALESCE(NULLIF($3, ''), stripe_customer_id),
                 stripe_subscription_id = COALESCE(NULLIF($4, ''), stripe_subscription_id),
-                subscription_status = $5
+                subscription_status = $5,
+                onboarding_completed = CASE WHEN $5 IN ('active', 'trialing') THEN TRUE ELSE onboarding_completed END
             WHERE tenant_id = $1;
             """,
             tenant_id,
             safe_plan,
             stripe_customer_id,
             stripe_subscription_id,
-            subscription_status[:30],
+            safe_status,
+        )
+
+
+async def complete_tenant_onboarding(
+    tenant_id: str,
+    company_name: str,
+    industry: str,
+    country: str,
+    currency: str,
+    timezone_str: str,
+    contact_phone: str,
+    team_size: str,
+    primary_goal: str,
+    website: str = "",
+) -> None:
+    clean_company = company_name.strip()[:80]
+    clean_curr = currency.strip().upper()[:3] or "MXN"
+    clean_tz = timezone_str.strip()[:60] or "America/Mexico_City"
+    clean_phone = contact_phone.strip()[:30]
+    clean_web = safe_http_url(website) or website.strip()[:120]
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            """
+            UPDATE tenants SET
+                company_name = $2,
+                industry = $3,
+                country = $4,
+                default_currency = $5,
+                billing_currency = $5,
+                timezone = $6,
+                contact_phone = $7,
+                human_agent_phone = CASE WHEN human_agent_phone = '' THEN $7 ELSE human_agent_phone END,
+                team_size = $8,
+                primary_goal = $9,
+                website = CASE WHEN $10 <> '' THEN $10 ELSE website END,
+                email_signature = $11,
+                onboarding_completed = TRUE
+            WHERE tenant_id = $1;
+            """,
+            tenant_id,
+            clean_company,
+            industry.strip()[:60],
+            country.strip().upper()[:10] or "MX",
+            clean_curr,
+            clean_tz,
+            clean_phone,
+            team_size.strip()[:30],
+            primary_goal.strip()[:120],
+            clean_web,
+            f"Atentamente,\nEquipo {clean_company[:60]}",
+        )
+
+
+async def update_tenant_vip_setup(
+    tenant_id: str,
+    vip_setup_status: str,
+    stripe_customer_id: str = "",
+    notes: str = "",
+) -> None:
+    safe_status = vip_setup_status if vip_setup_status in {"none", "requested", "paid", "completed"} else "none"
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            """
+            UPDATE tenants SET
+                vip_setup_status = $2,
+                stripe_customer_id = COALESCE(NULLIF($3, ''), stripe_customer_id),
+                vip_setup_paid_at = CASE WHEN $2 IN ('paid', 'completed') AND vip_setup_paid_at IS NULL THEN NOW() ELSE vip_setup_paid_at END,
+                vip_setup_notes = CASE WHEN $4 <> '' THEN $4 ELSE vip_setup_notes END
+            WHERE tenant_id = $1;
+            """,
+            tenant_id,
+            safe_status,
+            stripe_customer_id,
+            notes.strip()[:500],
+        )
+
+
+async def tenant_has_superadmin_owner(tenant_id: str) -> bool:
+    if not _pool or not tenant_id:
+        return False
+    from app.config import SUPERADMIN_EMAILS
+
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT email, is_superadmin FROM users WHERE tenant_id = $1 AND is_active = TRUE;",
+            tenant_id,
+        )
+        for r in rows:
+            if r["is_superadmin"] or (r["email"] or "").strip().lower() in SUPERADMIN_EMAILS:
+                return True
+    return False
+
+
+async def count_tenant_seats(tenant_id: str) -> int:
+    async with _pool.acquire() as conn:
+        active_users = await conn.fetchval(
+            "SELECT COUNT(*) FROM users WHERE tenant_id = $1 AND is_active = TRUE;",
+            tenant_id,
+        )
+        pending_invites = await conn.fetchval(
+            "SELECT COUNT(*) FROM team_invites WHERE tenant_id = $1 AND accepted_at IS NULL AND expires_at > NOW();",
+            tenant_id,
+        )
+        return int(active_users or 0) + int(pending_invites or 0)
+
+
+async def list_all_tenants_for_superadmin() -> list[dict]:
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT
+                t.tenant_id,
+                t.company_name,
+                t.industry,
+                t.country,
+                t.contact_phone,
+                t.plan_tier,
+                t.subscription_status,
+                t.billing_currency,
+                t.onboarding_completed,
+                t.vip_setup_status,
+                t.vip_setup_notes,
+                t.monthly_quota_override,
+                to_char(t.created_at, 'DD/MM/YYYY') AS created_label,
+                COALESCE((
+                    SELECT u.email FROM users u
+                    WHERE u.tenant_id = t.tenant_id
+                    ORDER BY CASE u.role WHEN 'owner' THEN 0 ELSE 1 END, u.id ASC
+                    LIMIT 1
+                ), '—') AS owner_email,
+                COALESCE((SELECT COUNT(*) FROM users u WHERE u.tenant_id = t.tenant_id AND u.is_active = TRUE), 0) AS seats_count,
+                COALESCE((SELECT COUNT(*) FROM agents a WHERE a.tenant_id = t.tenant_id AND a.is_active = TRUE AND a.channel_account_id <> ''), 0) AS configured_channels,
+                COALESCE((
+                    SELECT COUNT(*) FROM messages m
+                    WHERE m.tenant_id = t.tenant_id
+                      AND (m.sender LIKE 'Asistente:%' OR m.sender LIKE '🤖%' OR m.sender LIKE '🚀%')
+                      AND date_trunc('month', m.created_at) = date_trunc('month', NOW())
+                ), 0) AS monthly_ai_used
+            FROM tenants t
+            ORDER BY t.created_at DESC;
+            """
+        )
+        return [dict(r) for r in rows]
+
+
+async def superadmin_update_tenant(
+    tenant_id: str,
+    plan_tier: str,
+    subscription_status: str,
+    vip_setup_status: str,
+    vip_setup_notes: str = "",
+    monthly_quota_override: int | None = None,
+    onboarding_completed: bool | None = None,
+) -> None:
+    safe_plan = plan_tier if plan_tier in {"none", "trial", "starter", "growth", "agency"} else "none"
+    safe_sub = subscription_status if subscription_status in {"inactive", "active", "trialing", "past_due", "canceled", "unpaid"} else "inactive"
+    safe_vip = vip_setup_status if vip_setup_status in {"none", "requested", "paid", "completed"} else "none"
+    quota_val = int(monthly_quota_override) if (monthly_quota_override and int(monthly_quota_override) > 0) else None
+
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            """
+            UPDATE tenants SET
+                plan_tier = $2,
+                subscription_status = $3,
+                vip_setup_status = $4,
+                vip_setup_paid_at = CASE WHEN $4 IN ('paid', 'completed') AND vip_setup_paid_at IS NULL THEN NOW() ELSE vip_setup_paid_at END,
+                vip_setup_notes = $5,
+                monthly_quota_override = $6,
+                onboarding_completed = COALESCE($7, onboarding_completed)
+            WHERE tenant_id = $1;
+            """,
+            tenant_id,
+            safe_plan,
+            safe_sub,
+            safe_vip,
+            vip_setup_notes.strip()[:500],
+            quota_val,
+            onboarding_completed,
         )
 
 
@@ -793,7 +970,12 @@ async def get_monthly_usage_count(tenant_id: str) -> int:
             """
             SELECT COUNT(*) FROM messages
             WHERE tenant_id = $1
-              AND (sender LIKE '🤖%' OR sender LIKE '🚀%')
+              AND (
+                  sender LIKE 'Asistente:%'
+                  OR sender LIKE 'Embudo Comercial%'
+                  OR sender LIKE '🤖%'
+                  OR sender LIKE '🚀%'
+              )
               AND date_trunc('month', created_at) = date_trunc('month', NOW());
             """,
             tenant_id,

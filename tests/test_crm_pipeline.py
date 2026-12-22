@@ -55,6 +55,8 @@ def crm_env():
                 email=f"crm_owner_a_{suffix}@e2e.test",
                 password="Password2026!",
                 plan_tier="agency",
+                subscription_status="active",
+                onboarding_completed=True,
                 full_name="Sofía Dueña",
             )
             created_tids.append(tid_a)
@@ -70,6 +72,8 @@ def crm_env():
                 email=f"crm_owner_b_{suffix}@e2e.test",
                 password="Password2026!",
                 plan_tier="agency",
+                subscription_status="active",
+                onboarding_completed=True,
                 full_name="Mateo Beta",
             )
             created_tids.append(tid_b)

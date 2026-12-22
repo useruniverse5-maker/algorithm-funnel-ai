@@ -60,7 +60,7 @@ SMTP_USER = os.getenv("SMTP_USER", "").strip()
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "").strip()
 SMTP_FROM_EMAIL = os.getenv("SMTP_FROM_EMAIL", SMTP_USER or "noreply@algorithmsoluciones.com").strip()
 
-# Stripe Billing (Suscripciones y Portal de Facturación)
+# Stripe Billing (Suscripciones, Pago Único VIP y Portal de Facturación)
 FREE_TRIAL_DAYS = max(0, int(os.getenv("FREE_TRIAL_DAYS", "0") or 0))
 STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "").strip()
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
@@ -70,6 +70,32 @@ STRIPE_PRICE_AGENCY = os.getenv("STRIPE_PRICE_AGENCY", "").strip()
 STRIPE_PRICE_STARTER_ANNUAL = os.getenv("STRIPE_PRICE_STARTER_ANNUAL", "").strip()
 STRIPE_PRICE_GROWTH_ANNUAL = os.getenv("STRIPE_PRICE_GROWTH_ANNUAL", "").strip()
 STRIPE_PRICE_AGENCY_ANNUAL = os.getenv("STRIPE_PRICE_AGENCY_ANNUAL", "").strip()
+
+# Configuración Inicial Llave en Mano por Especialistas ($1,000 USD / equivalente MXN)
+VIP_SETUP_PRICE_USD = int(os.getenv("VIP_SETUP_PRICE_USD", "1000") or 1000)
+VIP_SETUP_PRICE_MXN = int(os.getenv("VIP_SETUP_PRICE_MXN", "19500") or 19500)
+VIP_SETUP_PRICE_EUR = int(os.getenv("VIP_SETUP_PRICE_EUR", "950") or 950)
+STRIPE_PRICE_VIP_SETUP_USD = os.getenv("STRIPE_PRICE_VIP_SETUP_USD", "").strip()
+STRIPE_PRICE_VIP_SETUP_MXN = os.getenv("STRIPE_PRICE_VIP_SETUP_MXN", "").strip()
+STRIPE_PRICE_VIP_SETUP_EUR = os.getenv("STRIPE_PRICE_VIP_SETUP_EUR", "").strip()
+
+# Contacto Comercial / Ventas Asistidas y Superadmin de Plataforma
+SALES_WHATSAPP_NUMBER = "".join(
+    ch for ch in os.getenv("SALES_WHATSAPP_NUMBER", "").strip() if ch.isdigit()
+)
+SALES_CONTACT_EMAIL = os.getenv(
+    "SALES_CONTACT_EMAIL", SMTP_FROM_EMAIL or "comercial@algorithmsoluciones.com"
+).strip()
+SUPERADMIN_EMAILS: set[str] = {
+    e.strip().lower()
+    for e in os.getenv("SUPERADMIN_EMAILS", "").split(",")
+    if e.strip()
+}
+
+
+def is_superadmin_email(email: str | None) -> bool:
+    clean = (email or "").strip().lower()
+    return bool(clean and clean in SUPERADMIN_EMAILS)
 
 # Claves maestras de cifrado y sesión
 MASTER_ENCRYPTION_KEY = os.getenv(

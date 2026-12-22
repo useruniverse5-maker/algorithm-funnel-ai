@@ -62,6 +62,7 @@ UI_ICONS = {
     "eye": '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>',
     "eye_off": '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>',
     "tag": '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>',
+    "superadmin": '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
 }
 
 NAV_ICONS = UI_ICONS
@@ -312,7 +313,9 @@ SAAS_CSS = """
   .sb-logo img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .sb-company {
     font-weight: 700; font-size: 12.5px; color: var(--heading);
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    line-height: 1.25; white-space: normal; word-break: break-word;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden;
   }
   .sb-sub {
     font-size: 11px; color: var(--muted);
@@ -366,6 +369,78 @@ SAAS_CSS = """
   .role-owner { background: var(--warning-soft); color: var(--warning); border-color: rgba(180, 83, 9, 0.24); }
   .role-admin { background: var(--info-soft); color: var(--info); border-color: rgba(37, 99, 235, 0.24); }
   .role-agent { background: var(--brand-soft); color: var(--brand); border-color: var(--brand-border); }
+  .role-super { background: rgba(124, 58, 237, 0.14); color: #7c3aed; border-color: rgba(124, 58, 237, 0.3); }
+
+  /* Paywall Banner, VIP Setup Card & Upgrade Modal */
+  .plan-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    background: linear-gradient(135deg, rgba(180, 83, 9, 0.11), rgba(8, 115, 84, 0.08));
+    border: 1px solid rgba(180, 83, 9, 0.28);
+    border-radius: var(--radius);
+    padding: 12px 16px;
+    margin-bottom: 18px;
+  }
+  .plan-banner-copy { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+  .plan-banner-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .vip-card {
+    background: linear-gradient(135deg, #081524 0%, #0d2236 60%, #09352b 100%);
+    color: #f4f7fb;
+    border: 1px solid rgba(39, 183, 141, 0.38);
+    border-radius: var(--radius-lg);
+    padding: 24px;
+    margin-bottom: 18px;
+    box-shadow: var(--shadow-md);
+  }
+  .vip-card h2, .vip-card h3 { color: #ffffff; }
+  .vip-list {
+    list-style: none; padding: 0; margin: 14px 0 18px;
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px 16px;
+  }
+  .vip-list li {
+    display: flex; align-items: flex-start; gap: 8px;
+    font-size: 13px; color: #dbe6f3; line-height: 1.45;
+  }
+  .vip-check {
+    width: 18px; height: 18px; border-radius: 50%; flex-shrink: 0; margin-top: 1px;
+    display: grid; place-items: center;
+    background: rgba(39, 183, 141, 0.2); color: #27b78d;
+  }
+  @media (max-width: 720px) {
+    .vip-list { grid-template-columns: 1fr; }
+  }
+  .pw-modal-backdrop {
+    position: fixed; inset: 0; z-index: 950;
+    background: rgba(7, 11, 22, 0.62);
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  .pw-modal-backdrop.open { display: flex; }
+  .pw-modal {
+    width: 100%; max-width: 500px;
+    background: var(--card); border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg); padding: 26px; box-shadow: var(--shadow-md);
+  }
+  .lock-chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700;
+    background: var(--warning-soft); color: var(--warning);
+    border: 1px solid rgba(180, 83, 9, 0.26);
+  }
+  .onboarding-wrap {
+    min-height: 100dvh; display: flex; align-items: center; justify-content: center;
+    padding: 28px 16px; background: var(--bg);
+  }
+  .onboarding-card {
+    width: 100%; max-width: 720px; background: var(--card);
+    border: 1px solid var(--border); border-radius: var(--radius-lg);
+    padding: 30px; box-shadow: var(--shadow-md);
+  }
+  .onboarding-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px;
+  }
+  @media (max-width: 680px) {
+    .onboarding-grid { grid-template-columns: 1fr; }
+    .onboarding-card { padding: 20px 16px; }
+  }
 
   .main-pane { flex: 1; padding: 26px 30px; min-width: 0; max-width: 1460px; width: 100%; }
 
@@ -1062,6 +1137,10 @@ def render_app_shell(
     user_role: str = "owner",
     user_avatar: str = "",
     company_logo: str = "",
+    is_superadmin: bool = False,
+    has_active_plan: bool = True,
+    plan_label: str = "",
+    vip_setup_status: str = "none",
 ) -> str:
     role = normalize_role(user_role)
     display_name = (user_name or user_email.split("@")[0].title())[:40]
@@ -1071,6 +1150,8 @@ def render_app_shell(
         "agent": '<span class="role-pill role-agent">Agente</span>',
     }
     role_badge = role_badges[role]
+    if is_superadmin:
+        role_badge += ' <span class="role-pill role-super">Superadmin</span>'
 
     safe_logo = safe_avatar_src(company_logo)
     logo_html = (
@@ -1102,6 +1183,8 @@ def render_app_shell(
         admin_links += _link("billing", "/billing", "Pagos y Suscripción")
     if has_permission(role, "settings.manage"):
         admin_links += _link("settings", "/settings", "Configuración e Integraciones")
+    if is_superadmin:
+        admin_links += _link("superadmin", "/superadmin", "Control Superadmin")
 
     admin_section = (
         f'<div class="sb-sec">Empresa</div><nav class="sb-nav">{admin_links}</nav>'
@@ -1112,6 +1195,71 @@ def render_app_shell(
         '<div class="sb-sec">Cuenta</div>'
         '<nav class="sb-nav">' + _link("account", "/account", "Mi Perfil") + "</nav>"
     )
+
+    plan_banner_html = ""
+    paywall_modal_html = ""
+    if not has_active_plan and active_tab != "billing":
+        plan_banner_html = f"""
+        <div class="plan-banner" role="status">
+          <div class="plan-banner-copy">
+            <span class="lock-chip">{UI_ICONS["lock"]}<span>Modo Exploración</span></span>
+            <div style="font-size:13px;color:var(--text);">
+              <strong>Tu cuenta aún no tiene un plan activo.</strong> Recorre el panel libremente y activa una suscripción para conectar WhatsApp/IG/FB y encender las respuestas con IA.
+            </div>
+          </div>
+          <div class="plan-banner-actions">
+            <a href="/billing" class="btn btn-primary" style="padding:7px 14px;min-height:36px;font-size:12.5px;">Activar plan</a>
+            <a href="/billing#vip-setup" class="btn btn-ghost" style="padding:7px 14px;min-height:36px;font-size:12.5px;">Configuración Llave en Mano</a>
+          </div>
+        </div>
+        """
+
+    if not has_active_plan:
+        paywall_modal_html = f"""
+        <div id="paywallModalBackdrop" class="pw-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pwModalTitle">
+          <div class="pw-modal">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:10px;">
+              <div class="lock-chip">{UI_ICONS["lock"]}<span>Función de plan activo</span></div>
+              <button type="button" id="pwModalClose" class="btn btn-ghost" style="padding:4px 9px;min-height:34px;" aria-label="Cerrar">{UI_ICONS["x"]}</button>
+            </div>
+            <h2 id="pwModalTitle" style="margin:4px 0 8px;font-size:21px;">Activa tu plan para usar esta herramienta</h2>
+            <p id="pwModalDesc" style="margin:0 0 18px;font-size:13.5px;color:var(--muted);line-height:1.55;">
+              En Modo Exploración puedes recorrer todo el panel. Para conectar canales oficiales, usar la IA en vivo, disparar embudos o invitar a tu equipo, elige tu plan mensual o contrata la Configuración Inicial Llave en Mano por Especialistas.
+            </p>
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              <a href="/billing" class="btn btn-primary" style="width:100%;min-height:42px;">Ver planes y activar ahora</a>
+              <a href="/billing#vip-setup" class="btn btn-ghost" style="width:100%;min-height:40px;">Quiero que especialistas configuren todo ($1,000 USD)</a>
+            </div>
+          </div>
+        </div>
+        <script>
+          (function() {{
+            var bd = document.getElementById("paywallModalBackdrop");
+            var closeBtn = document.getElementById("pwModalClose");
+            var descEl = document.getElementById("pwModalDesc");
+            if (!bd) return;
+            function openModal(featureName) {{
+              if (descEl && featureName) {{
+                descEl.textContent = "Para habilitar " + featureName + " necesitas un plan activo. Activa tu suscripción en Pagos y Suscripción o solicita nuestra Configuración Inicial Llave en Mano.";
+              }}
+              bd.classList.add("open");
+            }}
+            function closeModal() {{ bd.classList.remove("open"); }}
+            document.addEventListener("click", function(ev) {{
+              var el = ev.target && ev.target.closest ? ev.target.closest("[data-paywall-lock]") : null;
+              if (!el) return;
+              ev.preventDefault();
+              ev.stopPropagation();
+              openModal(el.getAttribute("data-paywall-lock") || "");
+            }});
+            if (closeBtn) closeBtn.addEventListener("click", closeModal);
+            bd.addEventListener("click", function(ev) {{ if (ev.target === bd) closeModal(); }});
+            document.addEventListener("keydown", function(ev) {{ if (ev.key === "Escape") closeModal(); }});
+          }})();
+        </script>
+        """
+
+    sb_sub_label = "Superadmin · Acceso total" if is_superadmin else (plan_label or "Modo Exploración")
 
     return f"""
     <!DOCTYPE html>
@@ -1141,8 +1289,8 @@ def render_app_shell(
               <div class="sb-workspace-row">
                 <div class="sb-logo">{logo_html}</div>
                 <div style="min-width:0;">
-                  <div class="sb-company">{html.escape(company)}</div>
-                  <div class="sb-sub">Growth OS</div>
+                  <div class="sb-company" title="{html.escape(company, quote=True)}">{html.escape(company)}</div>
+                  <div class="sb-sub">{html.escape(sb_sub_label)}</div>
                 </div>
               </div>
             </a>
@@ -1170,8 +1318,9 @@ def render_app_shell(
             </form>
           </div>
         </aside>
-        <main class="main-pane">{body}</main>
+        <main class="main-pane">{plan_banner_html}{body}</main>
       </div>
+      {paywall_modal_html}
       {THEME_TOGGLE_SCRIPT}
       {PASSWORD_TOGGLE_SCRIPT}
     </body>

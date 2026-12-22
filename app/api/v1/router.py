@@ -17,7 +17,7 @@ from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field
 from app.ads_analyst import fetch_meta_ads_summary
 from app.billing import get_billing_overview
-from app.config import APP_BASE_URL, IS_PRODUCTION
+from app.config import APP_BASE_URL, IS_PRODUCTION, is_superadmin_email
 from app.core.audit import log_audit_event, log_security_event
 from app.core.deps import COOKIE_NAME, get_client_ip
 from app.core.permissions import (
@@ -30,6 +30,8 @@ from app.core.quotas import (
     evaluate_ai_quota,
     get_currency_catalog,
     get_plan_spec,
+    has_active_subscription,
+    is_superadmin_tenant,
     normalize_currency,
     normalize_overage_mode,
 )
@@ -164,6 +166,7 @@ def _public_user(tenant: dict[str, Any]) -> dict[str, Any]:
         "role_label": ROLE_LABELS.get(role, "Agente"),
         "avatar_url": tenant.get("user_avatar", ""),
         "auth_provider": tenant.get("auth_provider", "local"),
+        "is_superadmin": is_superadmin_tenant(tenant),
     }
 
 
@@ -173,8 +176,13 @@ def _public_tenant(tenant: dict[str, Any]) -> dict[str, Any]:
         "company_name": tenant.get("company_name"),
         "website": tenant.get("website", ""),
         "company_logo_url": tenant.get("company_logo_url", ""),
-        "plan_tier": (tenant.get("plan_tier") or "trial").lower(),
-        "subscription_status": (tenant.get("subscription_status") or "trial").lower(),
+        "industry": tenant.get("industry", ""),
+        "country": tenant.get("country", "MX"),
+        "onboarding_completed": bool(tenant.get("onboarding_completed", False)),
+        "plan_tier": (tenant.get("plan_tier") or "none").lower(),
+        "subscription_status": (tenant.get("subscription_status") or "inactive").lower(),
+        "has_active_subscription": has_active_subscription(tenant),
+        "vip_setup_status": (tenant.get("vip_setup_status") or "none").lower(),
         "default_currency": normalize_currency(tenant.get("default_currency")),
         "billing_currency": normalize_currency(
             tenant.get("billing_currency") or tenant.get("default_currency")
@@ -233,6 +241,7 @@ async def _load_session_tenant(cookie_value: str) -> dict[str, Any] | None:
     tenant["user_avatar"] = user.get("avatar_url") or ""
     tenant["auth_provider"] = user.get("auth_provider") or "local"
     tenant["session_version"] = int(user.get("session_version", 1))
+    tenant["is_superadmin"] = bool(user.get("is_superadmin")) or is_superadmin_email(user["email"])
     return tenant
 
 
@@ -240,6 +249,15 @@ async def require_api_user(request: Request) -> dict[str, Any]:
     tenant = await _load_session_tenant(request.cookies.get(COOKIE_NAME, ""))
     if not tenant:
         raise HTTPException(status_code=401, detail="Sesión no válida o expirada.")
+    path = request.url.path or ""
+    if not tenant.get("onboarding_completed", False) and path not in {
+        "/api/v1/auth/me",
+        "/api/v1/auth/logout",
+    }:
+        raise HTTPException(
+            status_code=403,
+            detail="Completa primero el perfil de tu empresa en /onboarding.",
+        )
     return tenant
 
 
@@ -872,6 +890,11 @@ async def api_update_agent(
     tenant: dict[str, Any] = Depends(require_api_permission("agents.manage")),
 ):
     _verify_api_origin(request)
+    if not has_active_subscription(tenant):
+        raise HTTPException(
+            status_code=402,
+            detail="Activa un plan en Pagos y Suscripción (/billing) para conectar o editar canales en vivo.",
+        )
     if not payload.agent_name.strip() or not payload.system_instructions.strip():
         raise HTTPException(
             status_code=400, detail="El nombre y las instrucciones comerciales son obligatorios."
