@@ -62,6 +62,7 @@ from app.modules.inventory.service import (
 )
 from app.modules.orders.exports import _safe_csv_cell, query_sales_and_payments
 from app.processor import send_outbound_message, set_ai_paused
+from app.core.rate_limit import check_rate_limit
 from app.redis_client import clear_failed_logins, is_login_blocked, record_failed_login
 from app.security import create_session_token, verify_password, verify_session_token
 
@@ -258,7 +259,8 @@ async def api_login(request: Request, response: Response, payload: LoginPayload)
     client_ip = get_client_ip(request)
     clean_email = payload.email.strip().lower()
     brute_key = f"{client_ip}:{clean_email}"
-    if await is_login_blocked(client_ip) or await is_login_blocked(brute_key):
+    ok_rl, _ = await check_rate_limit(f"auth:api_login:{client_ip}", max_requests=20, window_seconds=300)
+    if not ok_rl or await is_login_blocked(client_ip) or await is_login_blocked(brute_key):
         raise HTTPException(
             status_code=429,
             detail="Demasiados intentos. Espera 15 minutos por seguridad.",

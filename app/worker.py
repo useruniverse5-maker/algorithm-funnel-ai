@@ -1,5 +1,7 @@
 import asyncio
+from pathlib import Path
 import signal
+import time
 from app.core.realtime import inbox_hub
 from app.database import close_db, fetch_due_funnel_runs, init_db
 from app.processor import (
@@ -12,6 +14,14 @@ from app.processor import (
 from app.redis_client import close_redis, dequeue_job, init_redis
 
 _running = True
+HEARTBEAT_FILE = Path("/tmp/worker_heartbeat")
+
+
+def _touch_heartbeat() -> None:
+    try:
+        HEARTBEAT_FILE.write_text(str(int(time.time())), encoding="utf-8")
+    except Exception:
+        pass
 
 
 def _handle_shutdown(*_args):
@@ -40,12 +50,14 @@ async def run_worker() -> None:
     await init_db()
     await init_http_client()
     await inbox_hub.start(subscribe=False)
+    _touch_heartbeat()
     print("[WORKER]: Ready (Queue Consumer + Realtime Publisher + Omnichannel Funnel Scheduler active)...", flush=True)
 
     scheduler_task = asyncio.create_task(_funnel_scheduler_loop())
 
     try:
         while _running:
+            _touch_heartbeat()
             job = await dequeue_job(timeout=3)
             if not job:
                 continue

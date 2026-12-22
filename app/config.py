@@ -10,14 +10,28 @@ def _as_bool(val: str | None, default: bool = False) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
 
 
-ENVIRONMENT = os.getenv("ENVIRONMENT", "development").strip().lower()
+ENVIRONMENT = (os.getenv("ENVIRONMENT") or os.getenv("ENV") or "development").strip().lower()
 IS_PRODUCTION = ENVIRONMENT == "production"
-DEBUG_DOCS = _as_bool(os.getenv("DEBUG_DOCS"), default=not IS_PRODUCTION)
-ALLOW_INSECURE_WEBHOOK = _as_bool(
+DEBUG = (not IS_PRODUCTION) and _as_bool(os.getenv("DEBUG"), default=not IS_PRODUCTION)
+DEBUG_DOCS = (not IS_PRODUCTION) and _as_bool(os.getenv("DEBUG_DOCS"), default=not IS_PRODUCTION)
+ALLOW_INSECURE_WEBHOOK = (not IS_PRODUCTION) and _as_bool(
     os.getenv("ALLOW_INSECURE_WEBHOOK"), default=not IS_PRODUCTION
 )
 
 APP_BASE_URL = os.getenv("APP_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+
+_DEFAULT_CORS_ORIGINS = (
+    "https://app.algorithmsoluciones.com,https://algorithmsoluciones.com"
+    if IS_PRODUCTION
+    else "http://127.0.0.1:8000,http://localhost:8000,https://app.algorithmsoluciones.com,https://algorithmsoluciones.com"
+)
+CORS_ALLOWED_ORIGINS: list[str] = [
+    origin.strip().rstrip("/").lower()
+    for origin in os.getenv("CORS_ALLOWED_ORIGINS", _DEFAULT_CORS_ORIGINS).split(",")
+    if origin.strip()
+]
+if APP_BASE_URL and APP_BASE_URL.lower() not in CORS_ALLOWED_ORIGINS:
+    CORS_ALLOWED_ORIGINS.append(APP_BASE_URL.lower())
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 DATABASE_URL = os.getenv(

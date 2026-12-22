@@ -24,6 +24,10 @@ def validate_production_secrets() -> None:
         raise RuntimeError(
             "FATAL SECURITY ERROR: Set a strong 64-char SESSION_SECRET_KEY in .env for production."
         )
+    if MASTER_ENCRYPTION_KEY == SESSION_SECRET_KEY:
+        raise RuntimeError(
+            "FATAL SECURITY ERROR: MASTER_ENCRYPTION_KEY and SESSION_SECRET_KEY must be distinct."
+        )
     if not APP_SECRET:
         print("[SECURITY WARNING]: META_APP_SECRET is empty; Meta webhooks will be rejected.")
 

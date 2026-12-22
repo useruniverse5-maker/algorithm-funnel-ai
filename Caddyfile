@@ -1,14 +1,34 @@
 app.algorithmsoluciones.com {
     encode zstd gzip
 
+    tls {
+        protocols tls1.2 tls1.3
+    }
+
     request_body {
         max_size 15MB
     }
 
-    header {
-        -Server
-        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+    @not_widget {
+        not path /widget.js /api/widget/chat
     }
 
-    reverse_proxy api:8000
+    header {
+        -Server
+        -X-Powered-By
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=(), usb=()"
+    }
+
+    header @not_widget {
+        X-Frame-Options "DENY"
+        Content-Security-Policy "default-src 'self'; connect-src 'self' wss: https://accounts.google.com; img-src 'self' https: data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; script-src 'self' 'unsafe-inline' https://accounts.google.com; form-action 'self' https://accounts.google.com https://checkout.stripe.com https://billing.stripe.com; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; upgrade-insecure-requests"
+    }
+
+    reverse_proxy api:8000 {
+        header_down -Server
+        header_down -X-Powered-By
+    }
 }

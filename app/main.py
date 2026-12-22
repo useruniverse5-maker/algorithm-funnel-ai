@@ -44,6 +44,8 @@ from app.config import (
     ALLOW_INSECURE_WEBHOOK,
     APP_BASE_URL,
     APP_SECRET,
+    CORS_ALLOWED_ORIGINS,
+    DEBUG,
     DEBUG_DOCS,
     FREE_TRIAL_DAYS,
     GOOGLE_CLIENT_ID,
@@ -1027,9 +1029,10 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Algorithm Soluciones — Growth OS | Operación Comercial y CRM",
     version="12.2.0",
-    docs_url="/docs" if DEBUG_DOCS else None,
+    debug=DEBUG,
+    docs_url="/docs" if (DEBUG_DOCS and not IS_PRODUCTION) else None,
     redoc_url=None,
-    openapi_url="/openapi.json" if DEBUG_DOCS else None,
+    openapi_url="/openapi.json" if (DEBUG_DOCS and not IS_PRODUCTION) else None,
     lifespan=lifespan,
 )
 
@@ -1059,29 +1062,74 @@ async def permission_denied_handler(request: Request, exc: PermissionDeniedError
     return HTMLResponse(content=_shell(exc.tenant, "inbox", "Acceso Restringido", body), status_code=403)
 
 
+_WIDGET_PATHS = {"/widget.js", "/api/widget/chat"}
+
+
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
+    origin = (request.headers.get("origin") or "").strip().rstrip("/").lower()
+    is_widget = request.url.path in _WIDGET_PATHS
+
+    # Strict CORS preflight for non-widget routes
+    if not is_widget and request.method == "OPTIONS" and origin:
+        if origin in CORS_ALLOWED_ORIGINS:
+            return Response(
+                status_code=204,
+                headers={
+                    "Access-Control-Allow-Origin": origin,
+                    "Access-Control-Allow-Credentials": "true",
+                    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+                    "Vary": "Origin",
+                },
+            )
+        return Response(status_code=403, content="CORS origin not allowed")
+
     response = await call_next(request)
-    if request.url.path in {"/widget.js", "/api/widget/chat"}:
+    if "server" in response.headers:
+        del response.headers["server"]
+    if "x-powered-by" in response.headers:
+        del response.headers["x-powered-by"]
+
+    if is_widget:
         response.headers["Access-Control-Allow-Origin"] = "*"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
         response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        if IS_PRODUCTION:
+            response.headers["Strict-Transport-Security"] = (
+                "max-age=31536000; includeSubDomains; preload"
+            )
         return response
+
+    if origin and origin in CORS_ALLOWED_ORIGINS:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        response.headers["Vary"] = "Origin"
 
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    response.headers["Permissions-Policy"] = (
+        "geolocation=(), microphone=(), camera=(), payment=(), usb=()"
+    )
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' https: data:; "
+        "default-src 'self'; "
+        "connect-src 'self' ws: wss: https://accounts.google.com; "
+        "img-src 'self' https: data:; "
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com data:; "
-        "script-src 'self' 'unsafe-inline'; "
-        "form-action 'self' https://checkout.stripe.com https://billing.stripe.com; "
+        "script-src 'self' 'unsafe-inline' https://accounts.google.com; "
+        "form-action 'self' https://accounts.google.com https://checkout.stripe.com https://billing.stripe.com; "
+        "base-uri 'self'; "
+        "object-src 'none'; "
         "frame-ancestors 'none';"
     )
     if IS_PRODUCTION:
-        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        response.headers["Strict-Transport-Security"] = (
+            "max-age=31536000; includeSubDomains; preload"
+        )
     return response
 
 
@@ -1115,9 +1163,14 @@ async def home_landing():
     return render_landing_page()
 
 
+@app.get("/healthz")
+async def healthz_check():
+    return {"status": "ok"}
+
+
 @app.get("/health")
 async def health_check():
-    return {"status": "ok", "version": "12.1.0-hardened-ops"}
+    return {"status": "ok"}
 
 
 @app.get("/privacidad", response_class=HTMLResponse)
@@ -1198,7 +1251,8 @@ async def login_submit(request: Request, email: str = Form(...), password: str =
     client_ip = _get_client_ip(request)
     clean_email = email.strip().lower()
     brute_key = f"{client_ip}:{clean_email}"
-    if await is_login_blocked(client_ip) or await is_login_blocked(brute_key):
+    ok_rl, _ = await check_rate_limit(f"auth:login:{client_ip}", max_requests=20, window_seconds=300)
+    if not ok_rl or await is_login_blocked(client_ip) or await is_login_blocked(brute_key):
         return RedirectResponse(url="/login?error=Demasiados+intentos.+Espera+15+minutos+por+seguridad", status_code=303)
 
     user = await get_user_by_email(clean_email)
@@ -1276,6 +1330,13 @@ async def signup_submit(
     password: str = Form(...),
 ):
     verify_same_origin(request)
+    client_ip = _get_client_ip(request)
+    ok_rl, _ = await check_rate_limit(f"auth:signup:{client_ip}", max_requests=10, window_seconds=900)
+    if not ok_rl:
+        return RedirectResponse(
+            url="/signup?error=Demasiados+intentos+de+registro.+Intenta+en+15+minutos",
+            status_code=303,
+        )
     ok_pw, err_pw = validate_strong_password(password)
     if not ok_pw:
         return RedirectResponse(url=f"/signup?error={quote(err_pw)}", status_code=303)
@@ -1556,7 +1617,13 @@ async def forgot_password_page(sent: str = Query("")):
 @app.post("/forgot-password")
 async def forgot_password_submit(request: Request, email: str = Form(...)):
     verify_same_origin(request)
-    user = await get_user_by_email(email)
+    client_ip = _get_client_ip(request)
+    clean_email = email.strip().lower()
+    ok_ip, _ = await check_rate_limit(f"auth:forgot:{client_ip}", max_requests=10, window_seconds=900)
+    ok_em, _ = await check_rate_limit(f"auth:forgot_email:{clean_email}", max_requests=3, window_seconds=900)
+    if not ok_ip or not ok_em:
+        return RedirectResponse(url="/forgot-password?sent=1", status_code=303)
+    user = await get_user_by_email(clean_email)
     if user and user.get("is_active", True):
         token = create_password_reset_token(user["id"], user["email"], user["password_hash"])
         reset_link = f"{_base_url(request)}/reset-password?token={token}"
@@ -1590,6 +1657,13 @@ async def reset_password_submit(
     request: Request, token: str = Form(...), new_password: str = Form(...)
 ):
     verify_same_origin(request)
+    client_ip = _get_client_ip(request)
+    ok_rl, _ = await check_rate_limit(f"auth:reset:{client_ip}", max_requests=10, window_seconds=900)
+    if not ok_rl:
+        return RedirectResponse(
+            url="/login?error=Demasiados+intentos+de+restablecimiento.+Espera+15+minutos",
+            status_code=303,
+        )
     ok_pw, err_pw = validate_strong_password(new_password)
     if not ok_pw:
         return RedirectResponse(
@@ -2457,12 +2531,18 @@ async def billing_portal(
 # --- Webhooks: Meta, Shopify, Google Ads & Web Forms ---
 @app.get("/webhook")
 async def verify_meta_webhook(
+    request: Request,
     hub_mode: str | None = Query(None, alias="hub.mode"),
     hub_challenge: str | None = Query(None, alias="hub.challenge"),
     hub_verify_token: str | None = Query(None, alias="hub.verify_token"),
 ):
+    client_ip = _get_client_ip(request)
+    ok_rl, _ = await check_rate_limit(f"wh:meta_verify:{client_ip}", max_requests=30, window_seconds=60)
+    if not ok_rl:
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
     if (
         hub_mode == "subscribe"
+        and VERIFY_TOKEN
         and hub_verify_token
         and secrets.compare_digest(hub_verify_token, VERIFY_TOKEN)
     ):
@@ -2476,6 +2556,10 @@ async def unified_meta_webhook(
     background_tasks: BackgroundTasks,
     x_hub_signature_256: str | None = Header(None),
 ):
+    client_ip = _get_client_ip(request)
+    ok_rl, _ = await check_rate_limit(f"wh:meta:{client_ip}", max_requests=120, window_seconds=60)
+    if not ok_rl:
+        raise HTTPException(status_code=429, detail="Webhook rate limit exceeded")
     raw_body = await request.body()
     if len(raw_body) > 250_000:
         raise HTTPException(status_code=413, detail="Payload too large")
@@ -2523,6 +2607,12 @@ async def shopify_store_webhook(
     x_shopify_hmac_sha256: str | None = Header(None),
     x_shopify_topic: str = Header(""),
 ):
+    client_ip = _get_client_ip(request)
+    ok_rl, _ = await check_rate_limit(
+        f"wh:shopify:{tenant_id}:{client_ip}", max_requests=60, window_seconds=60
+    )
+    if not ok_rl:
+        raise HTTPException(status_code=429, detail="Webhook rate limit exceeded")
     raw_body = await request.body()
     if len(raw_body) > 250_000:
         raise HTTPException(status_code=413, detail="Payload too large")
@@ -2643,6 +2733,12 @@ async def _ingest_google_ads_lead(tenant: dict, data: dict, query_key: str = "")
 async def google_ads_lead_form_webhook(
     tenant_slug: str, request: Request, key: str = Query("")
 ):
+    client_ip = _get_client_ip(request)
+    ok_rl, _ = await check_rate_limit(
+        f"wh:gads:{tenant_slug}:{client_ip}", max_requests=60, window_seconds=60
+    )
+    if not ok_rl:
+        raise HTTPException(status_code=429, detail="Webhook rate limit exceeded")
     raw_body = await request.body()
     if len(raw_body) > 100_000:
         raise HTTPException(status_code=413, detail="Payload too large")
@@ -2657,6 +2753,12 @@ async def google_ads_lead_form_webhook(
 async def google_ads_and_web_form_webhook(
     tenant_id: str, request: Request, key: str = Query("")
 ):
+    client_ip = _get_client_ip(request)
+    ok_rl, _ = await check_rate_limit(
+        f"wh:leads:{tenant_id}:{client_ip}", max_requests=60, window_seconds=60
+    )
+    if not ok_rl:
+        raise HTTPException(status_code=429, detail="Webhook rate limit exceeded")
     raw_body = await request.body()
     if len(raw_body) > 100_000:
         raise HTTPException(status_code=413, detail="Payload too large")
@@ -4618,7 +4720,8 @@ async def widget_chat_endpoint(request: Request, req: WidgetChatRequest):
 
     ip = _get_client_ip(request)
     ok_rl, _ = await check_rate_limit(f"widget:{tid}:{ip}", max_requests=15, window_seconds=60)
-    if not ok_rl:
+    ok_ip_rl, _ = await check_rate_limit(f"widget:ip:{ip}", max_requests=30, window_seconds=60)
+    if not ok_rl or not ok_ip_rl:
         raise HTTPException(status_code=429, detail="Demasiados mensajes. Intenta en un minuto.")
 
     attribution = {

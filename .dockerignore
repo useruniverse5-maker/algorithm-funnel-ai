@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 .git
 .gitignore
 __pycache__
@@ -9,3 +11,9 @@ venv
 .tmp_demo_studio
 demo_output
 .pytest_cache
+backups
+*.sql
+*.sql.gz
+*.log
+*.pem
+*.key

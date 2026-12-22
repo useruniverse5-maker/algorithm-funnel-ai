@@ -32,13 +32,24 @@ def is_widget_origin_allowed(origin_header: str, allowed_origins_csv: str) -> bo
 
 async def check_rate_limit(bucket_key: str, max_requests: int, window_seconds: int) -> tuple[bool, int]:
     """Devuelve (permitido, restantes). Usa Redis si está activo; si no, ventana deslizante en memoria."""
-    r_conn = getattr(redis_client, "_redis", None) or getattr(redis_client, "redis_client", None)
+    getter = getattr(redis_client, "get_redis_client", None)
+    r_conn = getter() if callable(getter) else None
+    if r_conn is None:
+        r_conn = (
+            getattr(redis_client, "_redis_client", None)
+            or getattr(redis_client, "_redis", None)
+            or getattr(redis_client, "redis_client", None)
+        )
     if r_conn is not None:
         try:
             key = f"rl:{bucket_key}"
             current = await r_conn.incr(key)
             if current == 1:
                 await r_conn.expire(key, window_seconds)
+            else:
+                ttl = await r_conn.ttl(key)
+                if ttl == -1:
+                    await r_conn.expire(key, window_seconds)
             remaining = max(0, max_requests - int(current))
             return int(current) <= max_requests, remaining
         except Exception:

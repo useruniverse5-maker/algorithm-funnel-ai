@@ -34,6 +34,10 @@ async def close_redis() -> None:
         _redis_client = None
 
 
+def get_redis_client() -> Optional[redis.Redis]:
+    return _redis_client
+
+
 async def store_oauth_state(state: str, ttl_sec: int = 600) -> None:
     if _redis_client:
         try:
