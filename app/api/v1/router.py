@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from app.ads_analyst import fetch_meta_ads_summary
 from app.billing import get_billing_overview
 from app.config import APP_BASE_URL, IS_PRODUCTION
-from app.core.audit import log_audit_event
+from app.core.audit import log_audit_event, log_security_event
 from app.core.deps import COOKIE_NAME, get_client_ip
 from app.core.permissions import (
     ROLE_LABELS,
@@ -270,6 +270,16 @@ async def api_login(request: Request, response: Response, payload: LoginPayload)
     if not user or not verify_password(payload.password, user["password_hash"]):
         await record_failed_login(client_ip)
         await record_failed_login(brute_key)
+        await log_security_event(
+            "auth.login_failed",
+            tenant_id=user["tenant_id"] if user else "",
+            actor_type="user",
+            actor_id=str(user["id"]) if user else "",
+            actor_label=clean_email,
+            entity_type="auth",
+            ip_address=client_ip,
+            details={"channel": "api_v1", "reason": "invalid_credentials"},
+        )
         raise HTTPException(status_code=401, detail="Correo o contraseña incorrectos.")
 
     if not user.get("is_active", True):

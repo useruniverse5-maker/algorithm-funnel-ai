@@ -752,7 +752,7 @@ SAAS_CSS = """
   }
   .plan-box.current { border-color: var(--brand); background: var(--brand-soft); }
 
-  /* Split-screen Corporate Auth (aligned with app.algorithmsoluciones.com) */
+  /* Split-screen Corporate Auth (aligned with panel.algorithmsoluciones.com) */
   .auth-split {
     min-height: 100dvh; display: grid;
     grid-template-columns: minmax(0, 1.08fr) minmax(420px, 0.92fr);

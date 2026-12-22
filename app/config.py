@@ -18,12 +18,17 @@ ALLOW_INSECURE_WEBHOOK = (not IS_PRODUCTION) and _as_bool(
     os.getenv("ALLOW_INSECURE_WEBHOOK"), default=not IS_PRODUCTION
 )
 
-APP_BASE_URL = os.getenv("APP_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+APP_BASE_URL = (
+    os.getenv("APP_BASE_URL")
+    or os.getenv("PUBLIC_BASE_URL")
+    or ("https://panel.algorithmsoluciones.com" if IS_PRODUCTION else "http://127.0.0.1:8000")
+).rstrip("/")
+PUBLIC_BASE_URL = APP_BASE_URL
 
 _DEFAULT_CORS_ORIGINS = (
-    "https://app.algorithmsoluciones.com,https://algorithmsoluciones.com"
+    "https://panel.algorithmsoluciones.com,https://algorithmsoluciones.com"
     if IS_PRODUCTION
-    else "http://127.0.0.1:8000,http://localhost:8000,https://app.algorithmsoluciones.com,https://algorithmsoluciones.com"
+    else "http://127.0.0.1:8000,http://localhost:8000,https://panel.algorithmsoluciones.com,https://algorithmsoluciones.com"
 )
 CORS_ALLOWED_ORIGINS: list[str] = [
     origin.strip().rstrip("/").lower()

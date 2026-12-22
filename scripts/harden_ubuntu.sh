@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Ubuntu 24.04 LTS Production Hardening Script (Zero Trust / Defense in Depth)
+# Ubuntu 24.04 LTS Bank-Grade Production Hardening Script (CIS / Zero Trust)
 # Usage: sudo ADMIN_IP="x.x.x.x" bash scripts/harden_ubuntu.sh
 # ==============================================================================
 set -euo pipefail
@@ -12,7 +12,6 @@ fi
 
 ADMIN_IP="${ADMIN_IP:-}"
 if [[ -z "${ADMIN_IP}" ]]; then
-  # Fallback: detect current SSH client IP if running over SSH
   if [[ -n "${SSH_CLIENT:-}" ]]; then
     ADMIN_IP="${SSH_CLIENT%% *}"
   fi
@@ -29,7 +28,12 @@ if ! [[ "${ADMIN_IP}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]]; then
   exit 1
 fi
 
-echo "==> [1/8] Actualizando paquetes del sistema..."
+ADMIN_CIDR="${ADMIN_IP}"
+if [[ "${ADMIN_CIDR}" != */* ]]; then
+  ADMIN_CIDR="${ADMIN_CIDR}/32"
+fi
+
+echo "==> [1/9] Actualizando paquetes del sistema..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 apt-get upgrade -y
@@ -42,11 +46,12 @@ apt-get install -y --no-install-recommends \
   fail2ban \
   unattended-upgrades \
   apt-listchanges \
+  logrotate \
   unzip \
   git \
   openssl
 
-echo "==> [2/8] Configurando parches automáticos de seguridad (unattended-upgrades)..."
+echo "==> [2/9] Configurando parches automáticos de seguridad (unattended-upgrades)..."
 cat >/etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Download-Upgradeable-Packages "1";
@@ -68,12 +73,14 @@ Unattended-Upgrade::Automatic-Reboot-Time "04:30";
 EOF
 systemctl enable --now unattended-upgrades
 
-echo "==> [3/8] Configurando Swap de 2 GB para estabilidad..."
+echo "==> [3/9] Configurando Swap de 2 GB (chmod 600) y hardening del kernel (/etc/sysctl.d/99-security.conf)..."
 if ! swapon --show | grep -q "/swapfile"; then
   if [[ ! -f /swapfile ]]; then
     fallocate -l 2G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
     chmod 600 /swapfile
     mkswap /swapfile
+  else
+    chmod 600 /swapfile
   fi
   swapon /swapfile
   if ! grep -q "^/swapfile " /etc/fstab; then
@@ -81,22 +88,27 @@ if ! swapon --show | grep -q "/swapfile"; then
   fi
 fi
 
-cat >/etc/sysctl.d/99-hardening.conf <<'EOF'
-vm.swappiness=10
-vm.vfs_cache_pressure=50
-net.ipv4.tcp_syncookies=1
-net.ipv4.conf.all.rp_filter=1
-net.ipv4.conf.default.rp_filter=1
-net.ipv4.conf.all.accept_redirects=0
-net.ipv4.conf.default.accept_redirects=0
-net.ipv4.conf.all.send_redirects=0
-net.ipv4.conf.all.accept_source_route=0
-net.ipv6.conf.all.accept_redirects=0
-net.ipv6.conf.default.accept_redirects=0
+rm -f /etc/sysctl.d/99-hardening.conf
+cat >/etc/sysctl.d/99-security.conf <<'EOF'
+vm.swappiness = 10
+vm.vfs_cache_pressure = 50
+net.ipv4.tcp_syncookies = 1
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+kernel.kptr_restrict = 2
+kernel.dmesg_restrict = 1
 EOF
 sysctl --system >/dev/null
 
-echo "==> [4/8] Instalando Docker Engine oficial + Compose Plugin..."
+echo "==> [4/9] Instalando Docker Engine oficial + Compose Plugin..."
 if ! command -v docker >/dev/null 2>&1; then
   install -m 0755 -d /etc/apt/keyrings
   curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
@@ -113,7 +125,7 @@ if id -u ubuntu >/dev/null 2>&1; then
   usermod -aG docker ubuntu
 fi
 
-echo "==> [5/8] Instalando AWS CLI v2 (para backups cifrados a S3)..."
+echo "==> [5/9] Instalando AWS CLI v2 (para backups doblemente cifrados a S3)..."
 if ! command -v aws >/dev/null 2>&1; then
   ARCH="$(uname -m)"
   if [[ "${ARCH}" == "aarch64" ]]; then
@@ -128,43 +140,71 @@ if ! command -v aws >/dev/null 2>&1; then
   rm -rf "${TMP_DIR}"
 fi
 
-echo "==> [6/8] Endureciendo SSH (/etc/ssh/sshd_config.d/99-hardening.conf)..."
-cat >/etc/ssh/sshd_config.d/99-hardening.conf <<'EOF'
+echo "==> [6/9] Blindando SSH (/etc/ssh/sshd_config.d/99-bank-hardening.conf)..."
+rm -f /etc/ssh/sshd_config.d/99-hardening.conf
+cat >/etc/ssh/sshd_config.d/99-bank-hardening.conf <<'EOF'
 PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
-ChallengeResponseAuthentication no
+PermitEmptyPasswords no
 PubkeyAuthentication yes
 AuthenticationMethods publickey
-PermitEmptyPasswords no
 MaxAuthTries 3
 MaxSessions 4
-LoginGraceTime 30
-X11Forwarding no
+LoginGraceTime 20
 AllowAgentForwarding no
 AllowTcpForwarding no
+X11Forwarding no
 ClientAliveInterval 300
 ClientAliveCountMax 2
 EOF
 sshd -t
 systemctl reload ssh || systemctl restart ssh
 
-echo "==> [7/8] Configurando UFW (solo 80/443 público y 22 desde ${ADMIN_IP})..."
+echo "==> [7/9] Configurando UFW (solo 80/tcp, 443/tcp y 22/tcp desde ${ADMIN_CIDR})..."
 ufw --force reset
 ufw default deny incoming
 ufw default allow outgoing
 ufw allow 80/tcp comment "Caddy HTTP/ACME"
 ufw allow 443/tcp comment "Caddy HTTPS"
-ufw allow 443/udp comment "Caddy HTTP/3 QUIC"
-ufw allow from "${ADMIN_IP}" to any port 22 proto tcp comment "SSH restricted to Admin IP"
+ufw allow from "${ADMIN_CIDR}" to any port 22 proto tcp comment "SSH restricted to Admin IP"
 ufw --force enable
 ufw status verbose
 
-echo "==> [8/8] Configurando Fail2ban (SSH + escaneos HTTP agresivos)..."
+echo "==> [8/9] Configurando rotación de logs (logrotate) y directorio /var/log/caddy..."
+install -d -m 755 /var/log/caddy
+touch /var/log/caddy/access.log
+chmod 644 /var/log/caddy/access.log
+
+cat >/etc/logrotate.d/algorithm-caddy <<'EOF'
+/var/log/caddy/*.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}
+EOF
+
+cat >/etc/logrotate.d/algorithm-backup <<'EOF'
+/var/log/algorithm-backup.log {
+    weekly
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0600 root root
+}
+EOF
+
+echo "==> [9/9] Configurando Fail2ban (SSH 24h tras 3 fallos + escaneos HTTP en logs de Caddy)..."
 cat >/etc/fail2ban/filter.d/caddy-badbots.conf <<'EOF'
 [Definition]
 failregex = ^.*"remote_ip":"<HOST>".*"status":(400|401|403|404|429).*$
-ignoreregex = ^.*"uri":"/(favicon\.ico|robots\.txt|healthz)".*$
+ignoreregex = ^.*"uri":"/(favicon\.ico|robots\.txt|healthz|health)".*$
 EOF
 
 cat >/etc/fail2ban/jail.local <<EOF
@@ -173,7 +213,7 @@ bantime = 1h
 findtime = 10m
 maxretry = 5
 backend = systemd
-ignoreip = 127.0.0.1/8 ::1 ${ADMIN_IP}
+ignoreip = 127.0.0.1/8 ::1 ${ADMIN_CIDR}
 
 [sshd]
 enabled = true
@@ -183,9 +223,11 @@ bantime = 24h
 findtime = 15m
 
 [caddy-badbots]
-enabled = false
+enabled = true
+backend = auto
 filter = caddy-badbots
-logpath = /var/lib/docker/containers/*/*-json.log
+logpath = /var/log/caddy/access.log
+action = iptables-multiport[name=caddy-badbots, port="http,https", protocol=tcp, chain="DOCKER-USER"]
 maxretry = 40
 findtime = 2m
 bantime = 1h
@@ -194,11 +236,11 @@ EOF
 systemctl enable --now fail2ban
 systemctl restart fail2ban
 
-install -d -m 750 -o ubuntu -g ubuntu /opt/algorithm
+install -d -m 700 -o ubuntu -g ubuntu /opt/algorithm
 
-echo "==> Hardening completado exitosamente."
-echo "    - SSH endurecido (solo llave pública, PermitRootLogin no, MaxAuthTries 3)"
-echo "    - UFW activo (80/443 público, 22 restringido a ${ADMIN_IP})"
-echo "    - Fail2ban y unattended-upgrades activos"
-echo "    - Docker Engine + Compose + AWS CLI v2 instalados"
-echo "    - Swap 2 GB configurada"
+echo "==> Hardening nivel bancario completado exitosamente."
+echo "    - SSH blindado (/etc/ssh/sshd_config.d/99-bank-hardening.conf)"
+echo "    - Kernel sysctl endurecido (/etc/sysctl.d/99-security.conf)"
+echo "    - UFW activo (80/tcp, 443/tcp y 22/tcp restringido a ${ADMIN_CIDR})"
+echo "    - Fail2ban activo (sshd + caddy-badbots) y unattended-upgrades activo"
+echo "    - Logrotate configurado + Swap 2 GB (chmod 600) + /opt/algorithm (chmod 700)"

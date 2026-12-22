@@ -32,10 +32,10 @@ def test_security_headers_and_strict_cors():
     # Allowed production origin gets CORS headers
     r_ok = client.options(
         "/api/v1/auth/me",
-        headers={"Origin": "https://app.algorithmsoluciones.com"},
+        headers={"Origin": "https://panel.algorithmsoluciones.com"},
     )
     assert r_ok.status_code == 204
-    assert r_ok.headers.get("access-control-allow-origin") == "https://app.algorithmsoluciones.com"
+    assert r_ok.headers.get("access-control-allow-origin") == "https://panel.algorithmsoluciones.com"
 
     r_root = client.options(
         "/api/v1/auth/me",
@@ -136,3 +136,22 @@ def test_rate_limiting_blocks_webhook_flood(monkeypatch):
     r_blocked = client.get("/webhook")
     assert r_blocked.status_code == 429
     _MEM_BUCKETS.clear()
+
+
+def test_structured_security_audit_redacts_secrets():
+    from app.core.audit import emit_structured_security_log
+
+    rec = emit_structured_security_log(
+        "auth.login_failed",
+        actor_label="user@example.com",
+        ip_address="203.0.113.10",
+        details={
+            "password": "SuperSecretPassword123!",
+            "access_token": "tok_live_secret",
+            "reason": "invalid_credentials",
+        },
+    )
+    assert rec["audit_event"] == "auth.login_failed"
+    assert rec["details"]["password"] == "[REDACTED]"
+    assert rec["details"]["access_token"] == "[REDACTED]"
+    assert rec["details"]["reason"] == "invalid_credentials"

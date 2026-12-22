@@ -53,7 +53,7 @@ from app.config import (
     IS_PRODUCTION,
     VERIFY_TOKEN,
 )
-from app.core.audit import log_audit_event
+from app.core.audit import log_audit_event, log_security_event
 from app.core.deps import (
     COOKIE_NAME,
     PermissionDeniedError,
@@ -1259,6 +1259,16 @@ async def login_submit(request: Request, email: str = Form(...), password: str =
     if not user or not verify_password(password, user["password_hash"]):
         await record_failed_login(client_ip)
         await record_failed_login(brute_key)
+        await log_security_event(
+            "auth.login_failed",
+            tenant_id=user["tenant_id"] if user else "",
+            actor_type="user",
+            actor_id=str(user["id"]) if user else "",
+            actor_label=clean_email,
+            entity_type="auth",
+            ip_address=client_ip,
+            details={"channel": "web_form", "reason": "invalid_credentials"},
+        )
         return RedirectResponse(url="/login?error=Correo+o+contraseña+incorrectos", status_code=303)
 
     if not user.get("is_active", True):
@@ -2564,6 +2574,13 @@ async def unified_meta_webhook(
     if len(raw_body) > 250_000:
         raise HTTPException(status_code=413, detail="Payload too large")
     if not verify_meta_signature(raw_body, x_hub_signature_256):
+        await log_security_event(
+            "webhook.invalid_signature",
+            actor_type="webhook",
+            entity_type="meta_webhook",
+            ip_address=client_ip,
+            details={"path": "/webhook", "has_signature_header": bool(x_hub_signature_256)},
+        )
         raise HTTPException(status_code=401, detail="Invalid HMAC signature")
 
     payload = await request.json()
@@ -2646,6 +2663,13 @@ async def _ingest_google_ads_lead(tenant: dict, data: dict, query_key: str = "")
 
     provided_key = str(data.get("google_key") or query_key or "")
     if not provided_key or not secrets.compare_digest(provided_key, expected_key):
+        await log_security_event(
+            "webhook.invalid_google_key",
+            tenant_id=tenant.get("tenant_id", ""),
+            actor_type="webhook",
+            entity_type="google_ads_webhook",
+            details={"key_provided": bool(provided_key)},
+        )
         raise HTTPException(status_code=401, detail="Invalid Google Ads webhook key")
 
     fields: dict[str, str] = {}
@@ -4294,6 +4318,22 @@ async def agents_create(
             url="/agents?error=Ese+Phone+Number+ID+o+cuenta+ya+está+asignado+a+otro+agente",
             status_code=303,
         )
+    await log_audit_event(
+        tenant["tenant_id"],
+        "agents.created",
+        "user",
+        str(tenant["user_id"]),
+        tenant["user_email"],
+        "agent",
+        channel,
+        _get_client_ip(request),
+        after_data={
+            "agent_name": agent_name.strip()[:80],
+            "channel": channel.strip()[:40],
+            "channel_account_id": channel_account_id.strip()[:60],
+            "token_configured": bool(access_token.strip()),
+        },
+    )
     return RedirectResponse(url="/agents?saved=Agente+creado", status_code=303)
 
 
@@ -4353,6 +4393,16 @@ async def agents_toggle(
 ):
     verify_same_origin(request)
     await toggle_agent_status(tenant["tenant_id"], agent_id)
+    await log_audit_event(
+        tenant["tenant_id"],
+        "agents.toggled",
+        "user",
+        str(tenant["user_id"]),
+        tenant["user_email"],
+        "agent",
+        str(agent_id),
+        _get_client_ip(request),
+    )
     return RedirectResponse(url="/agents", status_code=303)
 
 
@@ -4362,6 +4412,16 @@ async def agents_delete(
 ):
     verify_same_origin(request)
     await delete_agent(tenant["tenant_id"], agent_id)
+    await log_audit_event(
+        tenant["tenant_id"],
+        "agents.deleted",
+        "user",
+        str(tenant["user_id"]),
+        tenant["user_email"],
+        "agent",
+        str(agent_id),
+        _get_client_ip(request),
+    )
     return RedirectResponse(url="/agents", status_code=303)
 
 
