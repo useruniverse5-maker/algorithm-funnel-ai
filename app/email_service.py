@@ -3,6 +3,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 import html
 import smtplib
+import ssl
 from app.config import SMTP_FROM_EMAIL, SMTP_HOST, SMTP_PASSWORD, SMTP_PORT, SMTP_USER
 from app.security import safe_hex_color, safe_http_url, sanitize_header_value
 
@@ -128,11 +129,21 @@ def _send_smtp_sync(
     msg.attach(MIMEText(plain_body, "plain", "utf-8"))
     msg.attach(MIMEText(html_body, "html", "utf-8"))
 
-    with smtplib.SMTP(host, port, timeout=12) as server:
-        server.starttls()
-        if user and password:
-            server.login(user, password)
-        server.sendmail(from_addr, [to_addr], msg.as_string())
+    ssl_ctx = ssl.create_default_context()
+    if int(port) == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=12, context=ssl_ctx) as server:
+            server.ehlo()
+            if user and password:
+                server.login(user, password)
+            server.sendmail(from_addr, [to_addr], msg.as_string())
+    else:
+        with smtplib.SMTP(host, port, timeout=12) as server:
+            server.ehlo()
+            server.starttls(context=ssl_ctx)
+            server.ehlo()
+            if user and password:
+                server.login(user, password)
+            server.sendmail(from_addr, [to_addr], msg.as_string())
 
 
 async def send_commercial_email(

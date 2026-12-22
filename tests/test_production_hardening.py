@@ -155,3 +155,72 @@ def test_structured_security_audit_redacts_secrets():
     assert rec["details"]["password"] == "[REDACTED]"
     assert rec["details"]["access_token"] == "[REDACTED]"
     assert rec["details"]["reason"] == "invalid_credentials"
+
+
+def test_smtp_uses_ssl_for_port_465_and_starttls_for_587(monkeypatch):
+    import smtplib
+    from app import email_service
+
+    calls = []
+
+    class FakeSMTPBase:
+        def __init__(self, host, port, timeout=None, context=None):
+            self.host = host
+            self.port = port
+            self.context = context
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def ehlo(self):
+            calls.append((self.kind, "ehlo"))
+
+        def starttls(self, context=None):
+            calls.append((self.kind, "starttls", context is not None))
+
+        def login(self, user, password):
+            calls.append((self.kind, "login", user))
+
+        def sendmail(self, from_addr, to_addrs, body):
+            calls.append((self.kind, "sendmail", from_addr, to_addrs))
+
+    class FakeSMTPSSL(FakeSMTPBase):
+        kind = "SMTP_SSL"
+
+    class FakeSMTP(FakeSMTPBase):
+        kind = "SMTP"
+
+    monkeypatch.setattr(smtplib, "SMTP_SSL", FakeSMTPSSL)
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+
+    email_service._send_smtp_sync(
+        "smtp.hostinger.com",
+        465,
+        "comercial@algorithmsoluciones.com",
+        "dummy",
+        "comercial@algorithmsoluciones.com",
+        "client@example.com",
+        "Test SSL",
+        "Hola",
+        "<p>Hola</p>",
+    )
+    assert ("SMTP_SSL", "login", "comercial@algorithmsoluciones.com") in calls
+    assert not any(c[0] == "SMTP_SSL" and c[1] == "starttls" for c in calls)
+
+    calls.clear()
+    email_service._send_smtp_sync(
+        "smtp.gmail.com",
+        587,
+        "hola@algorithmsoluciones.com",
+        "dummy",
+        "hola@algorithmsoluciones.com",
+        "client@example.com",
+        "Test STARTTLS",
+        "Hola",
+        "<p>Hola</p>",
+    )
+    assert ("SMTP", "starttls", True) in calls
+    assert ("SMTP", "login", "hola@algorithmsoluciones.com") in calls
