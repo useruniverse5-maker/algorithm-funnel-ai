@@ -8,8 +8,9 @@ _redis_client: Optional[redis.Redis] = None
 _LOCAL_SEEN_IDS = set()
 _LOCAL_PAUSED = set()
 _LOCAL_LOGIN_FAILS: dict[str, list[float]] = {}
-_LOCAL_OAUTH_STATES: dict[str, float] = {}
+_LOCAL_OAUTH_STATES: dict[str, tuple[float, str]] = {}
 _LOCAL_RATE_LIMITS: dict[str, list[float]] = {}
+_LOCAL_REVOKED_JTIS: dict[str, float] = {}
 
 QUEUE_KEY = "omnichannel:incoming_jobs"
 
@@ -38,27 +39,82 @@ def get_redis_client() -> Optional[redis.Redis]:
     return _redis_client
 
 
-async def store_oauth_state(state: str, ttl_sec: int = 600) -> None:
+async def store_oauth_state(state: str, ttl_sec: int = 600, next_url: str = "") -> None:
+    payload = json.dumps({"next": next_url or ""})
     if _redis_client:
         try:
-            await _redis_client.set(f"oauth_state:{state}", "1", ex=ttl_sec)
+            await _redis_client.set(f"oauth_state:{state}", payload, ex=ttl_sec)
             return
         except Exception:
             pass
-    _LOCAL_OAUTH_STATES[state] = time.time() + ttl_sec
+    _LOCAL_OAUTH_STATES[state] = (time.time() + ttl_sec, next_url or "")
+
+
+async def consume_oauth_state_with_meta(state: str) -> tuple[bool, str]:
+    if not state:
+        return False, ""
+    if _redis_client:
+        try:
+            key = f"oauth_state:{state}"
+            raw = await _redis_client.get(key)
+            if raw is None:
+                return False, ""
+            deleted = await _redis_client.delete(key)
+            if not deleted:
+                return False, ""
+            if raw == "1":
+                return True, ""
+            try:
+                data = json.loads(raw)
+                return True, str(data.get("next") or "")
+            except Exception:
+                return True, ""
+        except Exception:
+            pass
+    entry = _LOCAL_OAUTH_STATES.pop(state, None)
+    if not entry:
+        return False, ""
+    exp, next_url = entry
+    return (exp > time.time(), next_url if exp > time.time() else "")
 
 
 async def consume_oauth_state(state: str) -> bool:
-    if not state:
+    ok, _ = await consume_oauth_state_with_meta(state)
+    return ok
+
+
+async def revoke_session_jti(jti: str, ttl_sec: int = 604_800) -> None:
+    clean_jti = (jti or "").strip()
+    if not clean_jti:
+        return
+    ttl = max(60, int(ttl_sec))
+    if _redis_client:
+        try:
+            await _redis_client.set(f"revoked_jti:{clean_jti}", "1", ex=ttl)
+            return
+        except Exception:
+            pass
+    _LOCAL_REVOKED_JTIS[clean_jti] = time.time() + ttl
+
+
+async def is_session_jti_revoked(jti: str) -> bool:
+    clean_jti = (jti or "").strip()
+    if not clean_jti:
         return False
     if _redis_client:
         try:
-            deleted = await _redis_client.delete(f"oauth_state:{state}")
-            return bool(deleted)
+            val = await _redis_client.get(f"revoked_jti:{clean_jti}")
+            if val is not None:
+                return True
         except Exception:
             pass
-    exp = _LOCAL_OAUTH_STATES.pop(state, 0)
-    return exp > time.time()
+    exp = _LOCAL_REVOKED_JTIS.get(clean_jti)
+    if exp is None:
+        return False
+    if exp > time.time():
+        return True
+    _LOCAL_REVOKED_JTIS.pop(clean_jti, None)
+    return False
 
 
 async def is_duplicate_message(message_id: str) -> bool:

@@ -21,6 +21,10 @@ panel.algorithmsoluciones.com {
         not path /widget.js /api/widget/chat
     }
 
+    @static_assets {
+        path /static/*
+    }
+
     header {
         defer
         -Server
@@ -32,12 +36,19 @@ panel.algorithmsoluciones.com {
         Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=(), usb=()"
     }
 
+    header @static_assets {
+        defer
+        Cache-Control "public, max-age=86400, must-revalidate"
+    }
+
     header @not_widget {
         defer
         X-Frame-Options "DENY"
         Content-Security-Policy "default-src 'self'; connect-src 'self' wss: https://accounts.google.com; img-src 'self' https: data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; script-src 'self' 'unsafe-inline' https://accounts.google.com; form-action 'self' https://accounts.google.com https://checkout.stripe.com https://billing.stripe.com; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; upgrade-insecure-requests"
     }
 
+    # Dynamic/private/auth/API routes preserve upstream Cache-Control/Pragma/Expires/Vary
+    # emitted by FastAPI without caching or overriding headers at the edge proxy.
     reverse_proxy api:8000 {
         header_down -Server
         header_down -X-Powered-By

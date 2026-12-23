@@ -155,6 +155,19 @@ async def init_db() -> None:
                         ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 1;
                         UPDATE users SET role = 'owner' WHERE role IS NULL OR role = '';
 
+                        CREATE TABLE IF NOT EXISTS user_sessions (
+                            jti TEXT PRIMARY KEY,
+                            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                            tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+                            ip_address TEXT NOT NULL DEFAULT '',
+                            user_agent TEXT NOT NULL DEFAULT '',
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            expires_at TIMESTAMPTZ NOT NULL,
+                            revoked_at TIMESTAMPTZ
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_user_sessions_user_active
+                            ON user_sessions (user_id, revoked_at, expires_at);
+
                         CREATE TABLE IF NOT EXISTS team_invites (
                             id SERIAL PRIMARY KEY,
                             tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
@@ -472,12 +485,116 @@ async def update_user_password(user_id: int, new_password: str) -> None:
             user_id,
             pwd_hash,
         )
+        await conn.execute(
+            "UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL;",
+            user_id,
+        )
+
+
 async def bump_user_session_version(user_id: int) -> None:
     async with _pool.acquire() as conn:
         await conn.execute(
             "UPDATE users SET session_version = session_version + 1 WHERE id = $1;",
             user_id,
         )
+        await conn.execute(
+            "UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL;",
+            user_id,
+        )
+
+
+async def register_user_session(
+    jti: str,
+    user_id: int,
+    tenant_id: str,
+    ip_address: str = "",
+    user_agent: str = "",
+    ttl_sec: int = 604_800,
+) -> None:
+    clean_jti = (jti or "").strip()
+    if not clean_jti or not _pool:
+        return
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=max(60, int(ttl_sec)))
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO user_sessions (jti, user_id, tenant_id, ip_address, user_agent, expires_at, revoked_at)
+            VALUES ($1, $2, $3, $4, $5, $6, NULL)
+            ON CONFLICT (jti) DO UPDATE
+            SET ip_address = EXCLUDED.ip_address,
+                user_agent = EXCLUDED.user_agent,
+                expires_at = EXCLUDED.expires_at,
+                revoked_at = NULL;
+            """,
+            clean_jti[:120],
+            int(user_id),
+            tenant_id,
+            (ip_address or "")[:100],
+            (user_agent or "")[:240],
+            expires_at,
+        )
+
+
+async def revoke_user_session(
+    jti: str,
+    user_id: Optional[int] = None,
+    tenant_id: str = "",
+    ttl_sec: int = 604_800,
+) -> None:
+    clean_jti = (jti or "").strip()
+    if not clean_jti or not _pool:
+        return
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=max(60, int(ttl_sec)))
+    async with _pool.acquire() as conn:
+        if user_id is not None and tenant_id:
+            await conn.execute(
+                """
+                INSERT INTO user_sessions (jti, user_id, tenant_id, expires_at, revoked_at)
+                VALUES ($1, $2, $3, $4, NOW())
+                ON CONFLICT (jti) DO UPDATE SET revoked_at = COALESCE(user_sessions.revoked_at, NOW());
+                """,
+                clean_jti[:120],
+                int(user_id),
+                tenant_id,
+                expires_at,
+            )
+        else:
+            await conn.execute(
+                "UPDATE user_sessions SET revoked_at = COALESCE(revoked_at, NOW()) WHERE jti = $1;",
+                clean_jti[:120],
+            )
+
+
+async def is_db_session_revoked(jti: str) -> bool:
+    clean_jti = (jti or "").strip()
+    if not clean_jti or not _pool:
+        return False
+    async with _pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT revoked_at, expires_at FROM user_sessions WHERE jti = $1;",
+            clean_jti[:120],
+        )
+        if not row:
+            return False
+        if row["revoked_at"] is not None:
+            return True
+        if row["expires_at"] and row["expires_at"] <= datetime.now(timezone.utc):
+            return True
+        return False
+
+
+async def count_active_user_sessions(user_id: int) -> int:
+    if not _pool:
+        return 0
+    async with _pool.acquire() as conn:
+        val = await conn.fetchval(
+            """
+            SELECT COUNT(*) FROM user_sessions
+            WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > NOW();
+            """,
+            int(user_id),
+        )
+        return int(val or 0)
 
 
 async def update_tenant_billing_and_region(

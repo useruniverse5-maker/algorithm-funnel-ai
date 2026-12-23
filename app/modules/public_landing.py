@@ -12,7 +12,7 @@ from app.config import (
     SALES_WHATSAPP_NUMBER,
 )
 from app.core.ai_guardrails import sanitize_ai_input, sanitize_ai_output
-from app.core.deps import COOKIE_NAME, _resolve_authenticated_tenant, get_client_ip
+from app.core.deps import COOKIE_NAME, get_client_ip, resolve_session_tenant
 from app.core.quotas import CURRENCY_CONFIG
 from app.core.rate_limit import check_rate_limit
 from app.database import save_lead
@@ -1955,6 +1955,23 @@ def render_public_landing_page(panel_href: str = "") -> str:
             .finally(function() {{ if (sendBtn) sendBtn.disabled = false; }});
         }});
       }}
+      // 5) Anti-bfcache sync for landing CTA ("Ir a mi Panel" vs "Iniciar sesión")
+      var renderedSignedIn = {"true" if is_signed_in else "false"};
+      window.addEventListener("pageshow", function(ev) {{
+        var navEntries = (window.performance && window.performance.getEntriesByType)
+          ? window.performance.getEntriesByType("navigation")
+          : [];
+        var isBf = !!(ev && ev.persisted) || (navEntries.length > 0 && navEntries[0].type === "back_forward");
+        if (!isBf) return;
+        fetch("/api/v1/auth/session", {{ method: "GET", cache: "no-store", credentials: "same-origin" }})
+          .then(function(r) {{
+            var liveSignedIn = r.status === 200;
+            if (liveSignedIn !== renderedSignedIn) {{
+              window.location.reload();
+            }}
+          }})
+          .catch(function() {{}});
+      }});
     }})();
   </script>
 </body>
@@ -1964,12 +1981,10 @@ def render_public_landing_page(panel_href: str = "") -> str:
 @router.get("/", response_class=HTMLResponse)
 async def public_home(request: Request):
     # Navegación inteligente: "/" SIEMPRE muestra la Landing Page (nunca encierra al usuario).
-    # Si existe sesión activa válida, el encabezado muestra "Ir a mi Panel →".
+    # Si existe sesión activa válida (no revocada), el encabezado muestra "Ir a mi Panel →".
     panel_href = ""
     if request.cookies.get(COOKIE_NAME):
-        try:
-            tenant = await _resolve_authenticated_tenant(request)
+        tenant = await resolve_session_tenant(request.cookies.get(COOKIE_NAME, ""))
+        if tenant:
             panel_href = "/inbox" if tenant.get("onboarding_completed") else "/onboarding"
-        except Exception:
-            panel_href = ""
     return HTMLResponse(content=render_public_landing_page(panel_href=panel_href))

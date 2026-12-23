@@ -40,7 +40,14 @@ from app.database import (
     update_tenant_vip_setup,
 )
 from app.email_service import send_commercial_email
-from app.ui import BRAND_HEAD_ASSETS, SAAS_CSS, THEME_INIT_SCRIPT, UI_ICONS, brand_logo_html
+from app.ui import (
+    BRAND_HEAD_ASSETS,
+    SAAS_CSS,
+    THEME_INIT_SCRIPT,
+    UI_ICONS,
+    brand_logo_html,
+    build_session_guard_script,
+)
 
 router = APIRouter()
 
@@ -250,6 +257,7 @@ async def onboarding_page(
       {BRAND_HEAD_ASSETS}
       {THEME_INIT_SCRIPT}
       {SAAS_CSS}
+      {build_session_guard_script(user_id=tenant.get("user_id", ""), tenant_id=tenant.get("tenant_id", ""))}
     </head>
     <body>
       <main class="onboarding-wrap">
@@ -259,6 +267,7 @@ async def onboarding_page(
             <div style="display:flex;align-items:center;gap:8px;">
               <span class="badge" style="background:var(--brand-soft);color:var(--brand);border-color:var(--brand-border);">Paso 1 de 2 · Perfil de empresa</span>
               <form method="post" action="/logout" style="margin:0;">
+                <input type="hidden" name="csrf_token" value="{html.escape(tenant.get('csrf_token', ''), quote=True)}">
                 <button type="submit" class="btn btn-ghost" style="padding:5px 10px;min-height:32px;font-size:12px;">Cerrar sesión</button>
               </form>
             </div>
@@ -460,6 +469,7 @@ async def onboarding_choose_plan_page(
       {BRAND_HEAD_ASSETS}
       {THEME_INIT_SCRIPT}
       {SAAS_CSS}
+      {build_session_guard_script(user_id=tenant.get("user_id", ""), tenant_id=tenant.get("tenant_id", ""))}
     </head>
     <body>
       <main style="max-width:1120px;margin:0 auto;padding:28px 18px 48px;">

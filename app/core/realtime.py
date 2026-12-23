@@ -50,6 +50,7 @@ def is_allowed_origin(
 class InboxRealtimeHub:
     def __init__(self) -> None:
         self._clients: dict[str, set[WebSocket]] = {}
+        self._socket_meta: dict[WebSocket, tuple[str, int, str]] = {}
         self._redis_pub: Any = None
         self._redis_sub_client: Any = None
         self._listen_task: asyncio.Task | None = None
@@ -126,7 +127,13 @@ class InboxRealtimeHub:
                     except ValueError:
                         continue
                     tid = str(envelope.get("tenant_id") or "")
-                    if tid:
+                    if envelope.get("type") == "session.revoked":
+                        data = envelope.get("data") or {}
+                        await self.revoke_sessions_local(
+                            jti=str(data.get("jti") or ""),
+                            user_id=int(data.get("user_id") or 0),
+                        )
+                    elif tid:
                         await self.broadcast_local(tid, envelope)
             except asyncio.CancelledError:
                 raise
@@ -141,17 +148,56 @@ class InboxRealtimeHub:
                     await pubsub.unsubscribe(INBOX_CHANNEL)
                     await pubsub.aclose()
 
-    async def connect(self, tenant_id: str, websocket: WebSocket) -> None:
+    async def connect(
+        self,
+        tenant_id: str,
+        websocket: WebSocket,
+        user_id: int = 0,
+        jti: str = "",
+    ) -> None:
         await websocket.accept()
         self._clients.setdefault(tenant_id, set()).add(websocket)
+        self._socket_meta[websocket] = (tenant_id, int(user_id or 0), (jti or "").strip())
 
     def disconnect(self, tenant_id: str, websocket: WebSocket) -> None:
+        self._socket_meta.pop(websocket, None)
         bucket = self._clients.get(tenant_id)
         if not bucket:
             return
         bucket.discard(websocket)
         if not bucket:
             self._clients.pop(tenant_id, None)
+
+    async def revoke_sessions_local(self, jti: str = "", user_id: int = 0) -> None:
+        clean_jti = (jti or "").strip()
+        target_uid = int(user_id or 0)
+        if not clean_jti and not target_uid:
+            return
+        to_close: list[tuple[str, WebSocket]] = []
+        for ws, (tid, uid, sock_jti) in list(self._socket_meta.items()):
+            if (clean_jti and sock_jti == clean_jti) or (target_uid and uid == target_uid):
+                to_close.append((tid, ws))
+        for tid, ws in to_close:
+            self.disconnect(tid, ws)
+            with contextlib.suppress(Exception):
+                await ws.close(code=4401, reason="session_revoked")
+
+    async def publish_session_revoked(
+        self, tenant_id: str, jti: str = "", user_id: int = 0
+    ) -> None:
+        clean_jti = (jti or "").strip()
+        target_uid = int(user_id or 0)
+        if not clean_jti and not target_uid:
+            return
+        await self.revoke_sessions_local(jti=clean_jti, user_id=target_uid)
+        envelope = {
+            "tenant_id": tenant_id or "",
+            "type": "session.revoked",
+            "data": {"jti": clean_jti, "user_id": target_uid},
+        }
+        if self._use_redis and self._redis_pub is not None:
+            with contextlib.suppress(Exception):
+                await self._redis_pub.publish(INBOX_CHANNEL, json.dumps(envelope))
 
     async def broadcast_local(self, tenant_id: str, payload: dict[str, Any]) -> None:
         sockets = list(self._clients.get(tenant_id, ()))

@@ -4,12 +4,13 @@ import hmac
 import re
 import secrets
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 from cryptography.fernet import Fernet, InvalidToken
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from app.config import APP_SECRET, IS_PRODUCTION, MASTER_ENCRYPTION_KEY, SESSION_SECRET_KEY
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_AUTH_LOOP_PREFIXES = ("/logout", "/login", "/signup", "/auth/")
 
 
 def validate_production_secrets() -> None:
@@ -92,16 +93,78 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
 
+def sanitize_next_url(next_url: Optional[str]) -> str:
+    """Strictly validates internal relative redirect targets (anti Open Redirect & loop guard)."""
+    raw = (next_url or "").strip()
+    if not raw or len(raw) > 512:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return ""
+    if "\\" in raw or not raw.startswith("/") or raw.startswith("//"):
+        return ""
+    parsed = urlsplit(raw)
+    if parsed.scheme or parsed.netloc:
+        return ""
+    path = parsed.path or ""
+    if not path.startswith("/") or path.startswith("//"):
+        return ""
+    low_path = path.lower()
+    if any(low_path == pfx.rstrip("/") or low_path.startswith(pfx) for pfx in _AUTH_LOOP_PREFIXES):
+        return ""
+    return f"{path}?{parsed.query}" if parsed.query else path
+
+
 _session_serializer = URLSafeTimedSerializer(SESSION_SECRET_KEY, salt="saas-session-v10")
 _reset_serializer = URLSafeTimedSerializer(SESSION_SECRET_KEY, salt="password-reset-v10")
 
 
 def create_session_token(
-    user_id: int, tenant_id: str, email: str, session_version: int = 1
+    user_id: int,
+    tenant_id: str,
+    email: str,
+    session_version: int = 1,
+    jti: Optional[str] = None,
 ) -> str:
+    clean_jti = (jti or "").strip() or secrets.token_hex(16)
     return _session_serializer.dumps(
-        {"uid": user_id, "tid": tenant_id, "email": email, "sv": int(session_version)}
+        {
+            "uid": user_id,
+            "tid": tenant_id,
+            "email": email,
+            "sv": int(session_version),
+            "jti": clean_jti,
+        }
     )
+
+
+def get_session_jti(session_payload: Optional[dict], raw_token: str = "") -> str:
+    if isinstance(session_payload, dict):
+        jti = str(session_payload.get("jti") or "").strip()
+        if jti:
+            return jti
+    if raw_token:
+        return "tok_" + hashlib.sha256(raw_token.encode("utf-8")).hexdigest()[:32]
+    return ""
+
+
+def create_csrf_token(session_jti: str) -> str:
+    """Derives an HMAC-SHA256 CSRF token bound to the current session jti."""
+    clean_jti = (session_jti or "").strip()
+    if not clean_jti:
+        return ""
+    return hmac.new(
+        SESSION_SECRET_KEY.encode("utf-8"),
+        f"csrf:{clean_jti}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def verify_csrf_token(candidate: Optional[str], session_jti: str) -> bool:
+    clean_candidate = (candidate or "").strip()
+    expected = create_csrf_token(session_jti)
+    if not clean_candidate or not expected:
+        return False
+    return hmac.compare_digest(clean_candidate, expected)
 
 
 def verify_session_token(token: str, max_age_sec: int = 604_800) -> Optional[dict]:

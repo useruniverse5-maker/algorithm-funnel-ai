@@ -20,7 +20,14 @@ from app.ads_analyst import fetch_meta_ads_summary
 from app.billing import get_billing_overview
 from app.config import APP_BASE_URL, IS_PRODUCTION, is_superadmin_email
 from app.core.audit import log_audit_event, log_security_event
-from app.core.deps import COOKIE_NAME, get_client_ip
+from app.core.deps import (
+    COOKIE_NAME,
+    clear_auth_cookies,
+    get_client_ip,
+    resolve_session_tenant,
+    set_session_cookies,
+    verify_csrf_protection,
+)
 from app.core.permissions import (
     ROLE_LABELS,
     assignable_roles_for,
@@ -55,6 +62,8 @@ from app.database import (
     list_recent_funnel_runs,
     list_tenant_agents,
     list_tenant_users,
+    register_user_session,
+    revoke_user_session,
     save_message,
     update_agent,
     update_lead_crm,
@@ -67,8 +76,18 @@ from app.modules.inventory.service import (
 from app.modules.orders.exports import _safe_csv_cell, query_sales_and_payments
 from app.processor import send_outbound_message, set_ai_paused
 from app.core.rate_limit import check_rate_limit
-from app.redis_client import clear_failed_logins, is_login_blocked, record_failed_login
-from app.security import create_session_token, verify_password, verify_session_token
+from app.redis_client import (
+    clear_failed_logins,
+    is_login_blocked,
+    record_failed_login,
+    revoke_session_jti,
+)
+from app.security import (
+    create_session_token,
+    get_session_jti,
+    verify_password,
+    verify_session_token,
+)
 
 MAX_MESSAGE_CHARS = 1500
 ALL_PERMISSIONS = (
@@ -213,38 +232,7 @@ def sanitize_stock_counts(counts: list[dict[str, Any]], can_approve: bool) -> li
 
 
 async def _load_session_tenant(cookie_value: str) -> dict[str, Any] | None:
-    session = verify_session_token(cookie_value or "")
-    if not session:
-        return None
-    user = None
-    uid = session.get("uid") or session.get("user_id")
-    if uid is not None:
-        try:
-            user = await get_user_by_id(int(uid))
-        except Exception:
-            user = None
-    if not user and session.get("email"):
-        user = await get_user_by_email(session["email"])
-    if not user or user["tenant_id"] != session.get("tid"):
-        return None
-    if not user.get("is_active", True):
-        return None
-    if int(session.get("sv", 1)) != int(user.get("session_version", 1)):
-        return None
-
-    tenant = await get_tenant_by_id(user["tenant_id"])
-    if not tenant:
-        return None
-
-    tenant["user_id"] = user["id"]
-    tenant["user_email"] = user["email"]
-    tenant["user_role"] = normalize_role(user.get("role"))
-    tenant["user_name"] = user.get("full_name") or user["email"].split("@")[0].title()
-    tenant["user_avatar"] = user.get("avatar_url") or ""
-    tenant["auth_provider"] = user.get("auth_provider") or "local"
-    tenant["session_version"] = int(user.get("session_version", 1))
-    tenant["is_superadmin"] = bool(user.get("is_superadmin")) or is_superadmin_email(user["email"])
-    return tenant
+    return await resolve_session_tenant(cookie_value)
 
 
 async def require_api_user(request: Request) -> dict[str, Any]:
@@ -254,7 +242,9 @@ async def require_api_user(request: Request) -> dict[str, Any]:
     path = request.url.path or ""
     if not tenant.get("onboarding_completed", False) and path not in {
         "/api/v1/auth/me",
+        "/api/v1/auth/session",
         "/api/v1/auth/logout",
+        "/api/v1/auth/logout-all",
     }:
         raise HTTPException(
             status_code=403,
@@ -310,20 +300,51 @@ async def api_login(request: Request, response: Response, payload: LoginPayload)
     token = _make_session_token(
         user["id"], user["tenant_id"], user["email"], int(user.get("session_version", 1))
     )
-    response.set_cookie(
-        key=COOKIE_NAME,
-        value=token,
-        httponly=True,
-        secure=IS_PRODUCTION,
-        samesite="lax",
-        max_age=604_800,
+    jti = get_session_jti(verify_session_token(token), token)
+    await register_user_session(
+        jti=jti,
+        user_id=int(user["id"]),
+        tenant_id=user["tenant_id"],
+        ip_address=client_ip,
+        user_agent=request.headers.get("user-agent", ""),
     )
+    set_session_cookies(response, token, jti)
     tenant = await _load_session_tenant(token)
     role = normalize_role(user.get("role"))
     return {
         "user": _public_user(tenant or {}),
         "tenant": _public_tenant(tenant or {}),
         "permissions": [p for p in ALL_PERMISSIONS if has_permission(role, p)],
+    }
+
+
+@router.get("/api/v1/auth/session")
+async def api_auth_session(request: Request, response: Response):
+    """Endpoint ligero para verificación en vivo (anti-bfcache / multi-tab)."""
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
+    response.headers["Vary"] = "Cookie"
+    tenant = await _load_session_tenant(request.cookies.get(COOKIE_NAME, ""))
+    if not tenant:
+        raise HTTPException(
+            status_code=401,
+            detail="Sesión no válida o expirada.",
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate, private, max-age=0",
+                "Pragma": "no-cache",
+                "Expires": "0",
+                "Vary": "Cookie",
+            },
+        )
+    return {
+        "authenticated": True,
+        "user_id": tenant["user_id"],
+        "tenant_id": tenant["tenant_id"],
+        "email": tenant["user_email"],
+        "role": normalize_role(tenant.get("user_role")),
+        "is_superadmin": is_superadmin_tenant(tenant),
+        "onboarding_completed": bool(tenant.get("onboarding_completed", False)),
     }
 
 
@@ -340,7 +361,17 @@ async def api_me(tenant: dict[str, Any] = Depends(require_api_user)):
 @router.post("/api/v1/auth/logout")
 async def api_logout(request: Request, response: Response):
     _verify_api_origin(request)
-    response.delete_cookie(COOKIE_NAME)
+    raw_cookie = request.cookies.get(COOKIE_NAME, "")
+    session = verify_session_token(raw_cookie)
+    jti = get_session_jti(session, raw_cookie)
+    verify_csrf_protection(request, session_jti=jti)
+    if jti:
+        await revoke_session_jti(jti)
+        uid = int(session["uid"]) if (session and session.get("uid") is not None) else None
+        tid = str(session.get("tid") or "") if session else ""
+        await revoke_user_session(jti, user_id=uid, tenant_id=tid)
+        await inbox_hub.publish_session_revoked(tid, jti=jti)
+    clear_auth_cookies(response)
     return {"ok": True}
 
 
@@ -351,8 +382,15 @@ async def api_logout_all(
     tenant: dict[str, Any] = Depends(require_api_user),
 ):
     _verify_api_origin(request)
+    jti = tenant.get("session_jti") or ""
+    verify_csrf_protection(request, session_jti=jti)
+    if jti:
+        await revoke_session_jti(jti)
     await bump_user_session_version(int(tenant["user_id"]))
-    response.delete_cookie(COOKIE_NAME)
+    await inbox_hub.publish_session_revoked(
+        tenant["tenant_id"], jti=jti, user_id=int(tenant["user_id"])
+    )
+    clear_auth_cookies(response)
     return {"ok": True}
 
 
@@ -763,25 +801,37 @@ async def ws_inbox(websocket: WebSocket):
         await websocket.close(code=1008)
         return
 
-    tenant = await _load_session_tenant(websocket.cookies.get(COOKIE_NAME, ""))
-    if (
-        not tenant
-        or not tenant.get("onboarding_completed", False)
-        or not has_permission(tenant.get("user_role"), "inbox.operate")
+    raw_cookie = websocket.cookies.get(COOKIE_NAME, "")
+    tenant = await _load_session_tenant(raw_cookie)
+    if not tenant:
+        await websocket.close(code=4401)
+        return
+    if not tenant.get("onboarding_completed", False) or not has_permission(
+        tenant.get("user_role"), "inbox.operate"
     ):
         await websocket.close(code=1008)
         return
 
     tid = tenant["tenant_id"]
-    await inbox_hub.connect(tid, websocket)
+    uid = int(tenant["user_id"])
+    jti = tenant.get("session_jti") or ""
+    await inbox_hub.connect(tid, websocket, user_id=uid, jti=jti)
     try:
         await websocket.send_json({"type": "connected", "tenant_id": tid})
         while True:
             try:
                 msg = await asyncio.wait_for(websocket.receive_text(), timeout=25.0)
                 if msg == "ping":
+                    still_valid = await _load_session_tenant(raw_cookie)
+                    if not still_valid:
+                        await websocket.close(code=4401, reason="session_revoked")
+                        break
                     await websocket.send_json({"type": "pong"})
             except asyncio.TimeoutError:
+                still_valid = await _load_session_tenant(raw_cookie)
+                if not still_valid:
+                    await websocket.close(code=4401, reason="session_revoked")
+                    break
                 # Keepalive frecuente para evitar cierres por inactividad (~100s) en Cloudflare Tunnel
                 await websocket.send_json({"type": "ping"})
     except WebSocketDisconnect:

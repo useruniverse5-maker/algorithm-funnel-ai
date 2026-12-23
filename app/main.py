@@ -62,13 +62,20 @@ from app.config import (
 from app.core.audit import log_audit_event, log_security_event
 from app.core.deps import (
     COOKIE_NAME,
+    INVITE_OAUTH_COOKIE,
+    LAST_INVITE_COOKIE,
     PermissionDeniedError,
     SubscriptionRequiredError,
+    UnauthenticatedRedirectError,
+    clear_auth_cookies,
     get_client_ip as _get_client_ip,
     notice_box as _notice_box,
     require_current_tenant,
     require_permission,
+    resolve_session_tenant,
+    set_session_cookies,
     shell as _shell,
+    verify_csrf_protection,
     verify_same_origin,
 )
 from app.core.permissions import (
@@ -122,7 +129,9 @@ from app.database import (
     list_tenant_users,
     regenerate_webhook_lead_key,
     register_tenant_and_owner,
+    register_user_session,
     revoke_invite,
+    revoke_user_session,
     save_lead,
     save_message,
     set_user_active,
@@ -160,20 +169,25 @@ from app.redis_client import (
     clear_failed_logins,
     close_redis,
     consume_oauth_state,
+    consume_oauth_state_with_meta,
     enqueue_job,
     init_redis,
     is_duplicate_message,
     is_login_blocked,
     record_failed_login,
+    revoke_session_jti,
     store_oauth_state,
 )
 from app.schemas import WidgetChatRequest
 from app.security import (
     create_password_reset_token,
     create_session_token,
+    get_session_jti,
+    sanitize_next_url,
     validate_production_secrets,
     verify_password,
     verify_password_reset_token,
+    verify_session_token,
 )
 from app.shopify_service import verify_shopify_hmac
 from app.ui import (
@@ -189,8 +203,6 @@ from app.ui import (
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_MESSAGE_CHARS = 1500
-INVITE_OAUTH_COOKIE = "saas_invite_tok"
-LAST_INVITE_COOKIE = "saas_last_invite"
 
 CHANNEL_BADGES = {
     "whatsapp": ("WhatsApp", "rgba(8, 115, 84, 0.14)", "#087354"),
@@ -652,17 +664,42 @@ INBOX_JS = """
     var syncInFlight = false;
     var syncQueued = false;
     var syncTimer = null;
+    var authStopped = false;
+    var wsReconnectTimer = null;
+
+    function stopRealtimeInbox() {
+      authStopped = true;
+      if (syncTimer) { clearTimeout(syncTimer); syncTimer = null; }
+      if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+      if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      if (ws) {
+        try { ws.close(1000, "logout"); } catch (e) {}
+      }
+    }
+
+    if (window.__algAuth) {
+      window.__algAuth.onLogout(stopRealtimeInbox);
+    }
 
     function syncInbox() {
+      if (authStopped || (window.__algAuth && window.__algAuth.isLoggingOut)) return;
       if (syncInFlight) { syncQueued = true; return; }
       syncInFlight = true;
       fetch("/api/v1/inbox", { cache: "no-store", credentials: "same-origin" })
-        .then(function(r) { return r.ok ? r.json() : null; })
-        .then(function(data) { if (data) applyInboxData(data); })
+        .then(function(r) {
+          if (r.status === 401) {
+            stopRealtimeInbox();
+            if (window.__algAuth) window.__algAuth.redirectToLogin("/login");
+            return null;
+          }
+          return r.ok ? r.json() : null;
+        })
+        .then(function(data) { if (data && !authStopped) applyInboxData(data); })
         .catch(function() {})
         .finally(function() {
           syncInFlight = false;
-          if (syncQueued) {
+          if (syncQueued && !authStopped) {
             syncQueued = false;
             scheduleSync(150);
           }
@@ -670,6 +707,7 @@ INBOX_JS = """
     }
 
     function scheduleSync(delayMs) {
+      if (authStopped) return;
       if (syncTimer) clearTimeout(syncTimer);
       syncTimer = setTimeout(syncInbox, delayMs || 150);
     }
@@ -680,6 +718,7 @@ INBOX_JS = """
     var reconnectDelay = 1500;
 
     function connectWs() {
+      if (authStopped || (window.__algAuth && window.__algAuth.isLoggingOut)) return;
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
       var proto = window.location.protocol === "https:" ? "wss://" : "ws://";
       try {
@@ -688,6 +727,7 @@ INBOX_JS = """
         setWsBadge(false);
         return;
       }
+      if (window.__algAuth) window.__algAuth.registerWs(ws);
 
       ws.onopen = function() {
         wsConnected = true;
@@ -699,6 +739,7 @@ INBOX_JS = """
             try { ws.send("ping"); } catch (e) {}
           }
         }, 25000);
+        if (window.__algAuth) window.__algAuth.registerTimer(pingTimer);
         scheduleSync(100);
       };
 
@@ -718,13 +759,28 @@ INBOX_JS = """
         } catch (e) {}
       };
 
-      ws.onclose = function() {
+      ws.onclose = function(ev) {
         wsConnected = false;
         setWsBadge(false);
+        if (window.__algAuth && ws) window.__algAuth.unregisterWs(ws);
         if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+        var closeCode = ev ? ev.code : 0;
+        if (
+          authStopped ||
+          (window.__algAuth && window.__algAuth.isLoggingOut) ||
+          closeCode === 4401 ||
+          closeCode === 4403 ||
+          closeCode === 1008
+        ) {
+          stopRealtimeInbox();
+          if (closeCode === 4401 && window.__algAuth) {
+            window.__algAuth.redirectToLogin("/login");
+          }
+          return;
+        }
         var wait = reconnectDelay;
         reconnectDelay = Math.min(reconnectDelay * 1.7, 15000);
-        setTimeout(connectWs, wait);
+        wsReconnectTimer = setTimeout(connectWs, wait);
       };
 
       ws.onerror = function() {
@@ -735,16 +791,17 @@ INBOX_JS = """
     connectWs();
 
     var tick = 0;
-    setInterval(function() {
-      if (document.hidden) return;
+    var pollTimer = setInterval(function() {
+      if (authStopped || document.hidden) return;
       tick++;
       if (!wsConnected || tick % 5 === 0) {
         syncInbox();
       }
     }, 4000);
+    if (window.__algAuth) window.__algAuth.registerTimer(pollTimer);
 
     document.addEventListener("visibilitychange", function() {
-      if (!document.hidden) {
+      if (!document.hidden && !authStopped) {
         if (!wsConnected) connectWs();
         scheduleSync(100);
       }
@@ -1099,12 +1156,34 @@ async def permission_denied_handler(request: Request, exc: PermissionDeniedError
 
 
 _WIDGET_PATHS = {"/widget.js", "/api/widget/chat"}
+_PUBLIC_CACHEABLE_PREFIXES = ("/static/",)
+_HEALTH_PATHS = {"/health", "/healthz"}
+_NO_STORE_HEADER = "no-store, no-cache, must-revalidate, private, max-age=0"
+
+
+def _append_vary(headers, token: str) -> None:
+    existing = headers.get("Vary") or ""
+    parts = [p.strip() for p in existing.split(",") if p.strip()]
+    if not any(p.lower() == token.lower() for p in parts):
+        parts.append(token)
+        headers["Vary"] = ", ".join(parts)
+
+
+@app.exception_handler(UnauthenticatedRedirectError)
+async def unauthenticated_redirect_handler(request: Request, exc: UnauthenticatedRedirectError):
+    resp = RedirectResponse(url=exc.location, status_code=303)
+    if exc.clear_cookies:
+        clear_auth_cookies(resp)
+    return resp
 
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
+    path = request.url.path or "/"
     origin = (request.headers.get("origin") or "").strip().rstrip("/").lower()
-    is_widget = request.url.path in _WIDGET_PATHS
+    is_widget = path in _WIDGET_PATHS
+    is_static = any(path.startswith(pfx) for pfx in _PUBLIC_CACHEABLE_PREFIXES)
+    is_health = path in _HEALTH_PATHS
 
     # Strict CORS preflight for non-widget routes
     if not is_widget and request.method == "OPTIONS" and origin:
@@ -1115,7 +1194,7 @@ async def add_security_headers(request: Request, call_next):
                     "Access-Control-Allow-Origin": origin,
                     "Access-Control-Allow-Credentials": "true",
                     "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-                    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+                    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-CSRF-Token",
                     "Vary": "Origin",
                 },
             )
@@ -1142,7 +1221,15 @@ async def add_security_headers(request: Request, call_next):
     if origin and origin in CORS_ALLOWED_ORIGINS:
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Credentials"] = "true"
-        response.headers["Vary"] = "Origin"
+        _append_vary(response.headers, "Origin")
+
+    if is_static:
+        response.headers.setdefault("Cache-Control", "public, max-age=86400, must-revalidate")
+    elif not is_health:
+        response.headers["Cache-Control"] = _NO_STORE_HEADER
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+        _append_vary(response.headers, "Cookie")
 
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
@@ -1182,15 +1269,39 @@ def verify_meta_signature(raw_body: bytes, signature_header: str | None) -> bool
     return hmac.compare_digest(signature_header.split("=", 1)[1], expected)
 
 
-def _set_auth_cookie(response: RedirectResponse, token: str) -> None:
-    response.set_cookie(
-        key=COOKIE_NAME,
-        value=token,
-        httponly=True,
+def _set_auth_cookie(response: RedirectResponse, token: str, jti: str = "") -> None:
+    set_session_cookies(response, token, jti)
+
+
+def _clear_invite_cookie(response: Response) -> None:
+    response.delete_cookie(
+        key=INVITE_OAUTH_COOKIE,
+        path="/",
         secure=IS_PRODUCTION,
+        httponly=True,
         samesite="lax",
-        max_age=604_800,
     )
+
+
+async def _issue_session_on_response(
+    request: Request,
+    response: RedirectResponse,
+    user_id: int,
+    tenant_id: str,
+    email: str,
+    session_version: int = 1,
+) -> str:
+    token = _make_session_token(user_id, tenant_id, email, int(session_version))
+    jti = get_session_jti(verify_session_token(token), token)
+    await register_user_session(
+        jti=jti,
+        user_id=int(user_id),
+        tenant_id=tenant_id,
+        ip_address=_get_client_ip(request),
+        user_agent=request.headers.get("user-agent", ""),
+    )
+    _set_auth_cookie(response, token, jti)
+    return jti
 
 
 # --- Health & Legal (Public Landing "/" lives in app.modules.public_landing) ---
@@ -1244,20 +1355,45 @@ async def terms_of_service_page():
 
 # --- Authentication: Local, Strong Passwords, Google OAuth 2.0 & Invites ---
 @app.get("/login", response_class=HTMLResponse)
-async def login_page(error: str = Query(""), info: str = Query("")):
+async def login_page(
+    request: Request,
+    error: str = Query(""),
+    info: str = Query(""),
+    next: str = Query(""),
+    logged_out: str = Query(""),
+):
+    safe_next = sanitize_next_url(next)
+    if logged_out != "1" and request.cookies.get(COOKIE_NAME):
+        active_tenant = await resolve_session_tenant(request.cookies.get(COOKIE_NAME, ""))
+        if active_tenant:
+            if not active_tenant.get("onboarding_completed", False):
+                return RedirectResponse(url="/onboarding", status_code=303)
+            return RedirectResponse(url=safe_next or "/inbox", status_code=303)
+
+    display_info = info
+    if not display_info and logged_out == "1":
+        display_info = "Sesión cerrada correctamente."
+
+    google_href = f"/auth/google?next={quote(safe_next, safe='/?=&')}" if safe_next else "/auth/google"
+    next_hidden = (
+        f'<input type="hidden" name="next" value="{html.escape(safe_next, quote=True)}">'
+        if safe_next
+        else ""
+    )
     card_html = f"""
       <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.1em;color:var(--brand);margin-bottom:6px;">Bienvenido</div>
       <h2 style="margin:0 0 6px;font-size:24px;">Inicia sesión</h2>
       <p style="color:var(--muted);font-size:13.5px;margin:0 0 18px;">Accede al panel operativo de tu empresa como Dueño, Administrador o Agente.</p>
-      {_notice_box(error, "err")}{_notice_box(info, "ok")}
+      {_notice_box(error, "err")}{_notice_box(display_info, "ok")}
 
-      <a href="/auth/google" class="btn auth-google-btn">
+      <a href="{google_href}" class="btn auth-google-btn">
         {GOOGLE_SVG}<span>Continuar con Google</span>
       </a>
 
       <div class="auth-divider"><span></span><span>o ingresa con tu correo</span><span></span></div>
 
       <form method="post" action="/login" style="display:flex;flex-direction:column;gap:12px;">
+        {next_hidden}
         <div>
           <label style="display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:5px;">Correo electrónico</label>
           <input class="input" type="email" name="email" autocomplete="email" placeholder="tu@empresa.com" required>
@@ -1275,18 +1411,28 @@ async def login_page(error: str = Query(""), info: str = Query("")):
         ¿Aún no tienes cuenta? <a href="/signup" style="color:var(--brand);font-weight:700;text-decoration:none;">Registra tu empresa</a>
       </p>
     """
-    return render_auth_shell("Iniciar sesión", card_html)
+    resp = HTMLResponse(content=render_auth_shell("Iniciar sesión", card_html))
+    if logged_out == "1" and request.cookies.get(COOKIE_NAME):
+        clear_auth_cookies(resp)
+    return resp
 
 
 @app.post("/login")
-async def login_submit(request: Request, email: str = Form(...), password: str = Form(...)):
+async def login_submit(
+    request: Request,
+    email: str = Form(...),
+    password: str = Form(...),
+    next: str = Form(""),
+):
     verify_same_origin(request)
+    safe_next = sanitize_next_url(next)
+    next_qs = f"&next={quote(safe_next, safe='/?=&')}" if safe_next else ""
     client_ip = _get_client_ip(request)
     clean_email = email.strip().lower()
     brute_key = f"{client_ip}:{clean_email}"
     ok_rl, _ = await check_rate_limit(f"auth:login:{client_ip}", max_requests=20, window_seconds=300)
     if not ok_rl or await is_login_blocked(client_ip) or await is_login_blocked(brute_key):
-        return RedirectResponse(url="/login?error=Demasiados+intentos.+Espera+15+minutos+por+seguridad", status_code=303)
+        return RedirectResponse(url=f"/login?error=Demasiados+intentos.+Espera+15+minutos+por+seguridad{next_qs}", status_code=303)
 
     user = await get_user_by_email(clean_email)
     if not user or not verify_password(password, user["password_hash"]):
@@ -1302,7 +1448,7 @@ async def login_submit(request: Request, email: str = Form(...), password: str =
             ip_address=client_ip,
             details={"channel": "web_form", "reason": "invalid_credentials"},
         )
-        return RedirectResponse(url="/login?error=Correo+o+contraseña+incorrectos", status_code=303)
+        return RedirectResponse(url=f"/login?error=Correo+o+contraseña+incorrectos{next_qs}", status_code=303)
 
     if not user.get("is_active", True):
         return RedirectResponse(
@@ -1311,18 +1457,32 @@ async def login_submit(request: Request, email: str = Form(...), password: str =
 
     await clear_failed_logins(client_ip)
     await clear_failed_logins(brute_key)
-    token = _make_session_token(
-        user["id"], user["tenant_id"], user["email"], int(user.get("session_version", 1))
-    )
     tenant_row = await get_tenant_by_id(user["tenant_id"])
-    dest = "/inbox" if (tenant_row and tenant_row.get("onboarding_completed")) else "/onboarding"
+    dest = (
+        (safe_next or "/inbox")
+        if (tenant_row and tenant_row.get("onboarding_completed"))
+        else "/onboarding"
+    )
     resp = RedirectResponse(url=dest, status_code=303)
-    _set_auth_cookie(resp, token)
+    await _issue_session_on_response(
+        request, resp, user["id"], user["tenant_id"], user["email"], int(user.get("session_version", 1))
+    )
     return resp
 
 
 @app.get("/signup", response_class=HTMLResponse)
-async def signup_page(error: str = Query(""), plan: str = Query(""), billing: str = Query("")):
+async def signup_page(
+    request: Request,
+    error: str = Query(""),
+    plan: str = Query(""),
+    billing: str = Query(""),
+):
+    if request.cookies.get(COOKIE_NAME):
+        active_tenant = await resolve_session_tenant(request.cookies.get(COOKIE_NAME, ""))
+        if active_tenant:
+            dest = "/inbox" if active_tenant.get("onboarding_completed", False) else "/onboarding"
+            return RedirectResponse(url=dest, status_code=303)
+
     plan_key = plan.strip().lower()
     billing_txt = " · Anual (-16 %)" if billing.strip().lower() == "annual" else ""
     plan_suffix = " · Sin cobro hoy" if FREE_TRIAL_DAYS > 0 else " · Activación inmediata"
@@ -1398,14 +1558,17 @@ async def signup_submit(
         onboarding_completed=False,
         full_name=full_name,
     )
-    token = _make_session_token(user_id, tenant_id, email.strip().lower(), 1)
     resp = RedirectResponse(url="/onboarding", status_code=303)
-    _set_auth_cookie(resp, token)
+    await _issue_session_on_response(
+        request, resp, user_id, tenant_id, email.strip().lower(), 1
+    )
     return resp
 
 
 @app.get("/auth/google")
-async def google_oauth_start(request: Request, invite: str = Query("")):
+async def google_oauth_start(
+    request: Request, invite: str = Query(""), next: str = Query("")
+):
     if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
         return RedirectResponse(
             url="/login?error=El+acceso+con+Google+aún+no+está+habilitado+en+este+servidor",
@@ -1414,8 +1577,9 @@ async def google_oauth_start(request: Request, invite: str = Query("")):
     if invite and not await get_valid_invite_by_token(invite):
         return RedirectResponse(url="/login?error=La+invitación+caducó+o+no+es+válida", status_code=303)
 
+    safe_next = sanitize_next_url(next)
     state = secrets.token_urlsafe(24)
-    await store_oauth_state(state)
+    await store_oauth_state(state, next_url=safe_next)
     redirect_uri = f"{_base_url(request)}/auth/google/callback"
     params = urlencode(
         {
@@ -1433,13 +1597,14 @@ async def google_oauth_start(request: Request, invite: str = Query("")):
         resp.set_cookie(
             key=INVITE_OAUTH_COOKIE,
             value=invite,
+            path="/",
             httponly=True,
             secure=IS_PRODUCTION,
             samesite="lax",
             max_age=600,
         )
     else:
-        resp.delete_cookie(INVITE_OAUTH_COOKIE)
+        _clear_invite_cookie(resp)
     return resp
 
 
@@ -1448,13 +1613,24 @@ async def google_oauth_callback(
     request: Request, code: str = Query(""), state: str = Query(""), error: str = Query("")
 ):
     invite_tok = request.cookies.get(INVITE_OAUTH_COOKIE, "")
-    if error or not code or not await consume_oauth_state(state):
+    state_ok, next_url = (False, "") if (error or not code) else await consume_oauth_state_with_meta(state)
+    if error or not code or not state_ok:
+        # Si el navegador volvió con "Atrás" a un callback OAuth ya consumido y la sesión sigue activa,
+        # redirigir limpio al destino real sin generar bucle ni mostrar error falso.
+        if not error and request.cookies.get(COOKIE_NAME):
+            active_tenant = await resolve_session_tenant(request.cookies.get(COOKIE_NAME, ""))
+            if active_tenant:
+                dest = "/inbox" if active_tenant.get("onboarding_completed") else "/onboarding"
+                resp = RedirectResponse(url=dest, status_code=303)
+                _clear_invite_cookie(resp)
+                return resp
         resp = RedirectResponse(
             url="/login?error=Autenticación+con+Google+cancelada+o+inválida", status_code=303
         )
-        resp.delete_cookie(INVITE_OAUTH_COOKIE)
+        _clear_invite_cookie(resp)
         return resp
 
+    safe_next = sanitize_next_url(next_url)
     redirect_uri = f"{_base_url(request)}/auth/google/callback"
     async with httpx.AsyncClient(timeout=10.0) as client:
         tok_res = await client.post(
@@ -1469,7 +1645,7 @@ async def google_oauth_callback(
         )
         if tok_res.status_code >= 400:
             resp = RedirectResponse(url="/login?error=Error+verificando+token+de+Google", status_code=303)
-            resp.delete_cookie(INVITE_OAUTH_COOKIE)
+            _clear_invite_cookie(resp)
             return resp
         access_token = tok_res.json().get("access_token", "")
         info_res = await client.get(
@@ -1478,14 +1654,14 @@ async def google_oauth_callback(
         )
         if info_res.status_code >= 400:
             resp = RedirectResponse(url="/login?error=No+se+pudo+obtener+el+perfil+de+Google", status_code=303)
-            resp.delete_cookie(INVITE_OAUTH_COOKIE)
+            _clear_invite_cookie(resp)
             return resp
         profile = info_res.json()
 
     email = (profile.get("email") or "").strip().lower()
     if not email or not profile.get("email_verified"):
         resp = RedirectResponse(url="/login?error=Correo+de+Google+no+verificado", status_code=303)
-        resp.delete_cookie(INVITE_OAUTH_COOKIE)
+        _clear_invite_cookie(resp)
         return resp
 
     google_name = str(profile.get("name") or "")[:80]
@@ -1498,13 +1674,13 @@ async def google_oauth_callback(
                 url="/login?error=Debes+usar+la+cuenta+de+Google+asignada+en+tu+invitación",
                 status_code=303,
             )
-            resp.delete_cookie(INVITE_OAUTH_COOKIE)
+            _clear_invite_cookie(resp)
             return resp
         existing = await get_user_by_email(email)
         if existing:
             if existing["tenant_id"] != inv["tenant_id"]:
                 resp = RedirectResponse(url="/login?error=Ese+correo+ya+pertenece+a+otra+empresa", status_code=303)
-                resp.delete_cookie(INVITE_OAUTH_COOKIE)
+                _clear_invite_cookie(resp)
                 return resp
             tenant_id, user_id, sv = existing["tenant_id"], existing["id"], int(existing.get("session_version", 1))
         else:
@@ -1517,20 +1693,21 @@ async def google_oauth_callback(
             )
             if not accepted:
                 resp = RedirectResponse(url="/login?error=Invitación+ya+utilizada+o+expirada", status_code=303)
-                resp.delete_cookie(INVITE_OAUTH_COOKIE)
+                _clear_invite_cookie(resp)
                 return resp
             tenant_id, user_id, _ = accepted
             sv = 1
-        session_tok = _make_session_token(user_id, tenant_id, email, sv)
         resp = RedirectResponse(url="/inbox", status_code=303)
-        resp.delete_cookie(INVITE_OAUTH_COOKIE)
-        _set_auth_cookie(resp, session_tok)
+        _clear_invite_cookie(resp)
+        await _issue_session_on_response(request, resp, user_id, tenant_id, email, sv)
         return resp
 
     user = await get_user_by_email(email)
     if user:
         if not user.get("is_active", True):
-            return RedirectResponse(url="/login?error=Tu+cuenta+fue+desactivada+por+la+empresa", status_code=303)
+            resp = RedirectResponse(url="/login?error=Tu+cuenta+fue+desactivada+por+la+empresa", status_code=303)
+            _clear_invite_cookie(resp)
+            return resp
         if not user.get("full_name") or not user.get("avatar_url"):
             await update_user_profile(
                 user["id"],
@@ -1539,7 +1716,11 @@ async def google_oauth_callback(
             )
         tenant_id, user_id, sv = user["tenant_id"], user["id"], int(user.get("session_version", 1))
         tenant_row = await get_tenant_by_id(tenant_id)
-        dest = "/inbox" if (tenant_row and tenant_row.get("onboarding_completed")) else "/onboarding"
+        dest = (
+            (safe_next or "/inbox")
+            if (tenant_row and tenant_row.get("onboarding_completed"))
+            else "/onboarding"
+        )
     else:
         company_guess = (google_name or email.split("@")[0]).title() + " Workspace"
         tenant_id, user_id = await register_tenant_and_owner(
@@ -1556,9 +1737,9 @@ async def google_oauth_callback(
         sv = 1
         dest = "/onboarding"
 
-    session_tok = _make_session_token(user_id, tenant_id, email, sv)
     resp = RedirectResponse(url=dest, status_code=303)
-    _set_auth_cookie(resp, session_tok)
+    _clear_invite_cookie(resp)
+    await _issue_session_on_response(request, resp, user_id, tenant_id, email, sv)
     return resp
 
 
@@ -1633,9 +1814,8 @@ async def invite_submit(
         return RedirectResponse(url="/login?error=La+invitación+ya+fue+utilizada", status_code=303)
 
     tenant_id, user_id, email = accepted
-    session_tok = _make_session_token(user_id, tenant_id, email, 1)
     resp = RedirectResponse(url="/inbox", status_code=303)
-    _set_auth_cookie(resp, session_tok)
+    await _issue_session_on_response(request, resp, user_id, tenant_id, email, 1)
     return resp
 
 
@@ -1730,11 +1910,44 @@ async def reset_password_submit(
     return RedirectResponse(url="/login?info=Contraseña+actualizada.+Ya+puedes+iniciar+sesión", status_code=303)
 
 
+@app.get("/logout")
+async def logout_get_safe_redirect(request: Request):
+    """Evita que prefetch del navegador o historial disparen un cierre de sesión por GET."""
+    if request.cookies.get(COOKIE_NAME):
+        active_tenant = await resolve_session_tenant(request.cookies.get(COOKIE_NAME, ""))
+        if active_tenant:
+            dest = "/inbox" if active_tenant.get("onboarding_completed") else "/onboarding"
+            return RedirectResponse(url=dest, status_code=303)
+    return RedirectResponse(url="/login", status_code=303)
+
+
 @app.post("/logout")
-async def logout(request: Request):
-    verify_same_origin(request)
-    resp = RedirectResponse(url="/login", status_code=303)
-    resp.delete_cookie(COOKIE_NAME)
+async def logout(request: Request, csrf_token: str = Form("")):
+    raw_cookie = request.cookies.get(COOKIE_NAME, "")
+    session = verify_session_token(raw_cookie)
+    jti = get_session_jti(session, raw_cookie)
+    verify_csrf_protection(request, form_csrf_token=csrf_token, session_jti=jti)
+
+    if jti:
+        await revoke_session_jti(jti)
+        uid = int(session["uid"]) if (session and session.get("uid") is not None) else None
+        tid = str(session.get("tid") or "") if session else ""
+        email = str(session.get("email") or "") if session else ""
+        await revoke_user_session(jti, user_id=uid, tenant_id=tid)
+        await inbox_hub.publish_session_revoked(tid, jti=jti)
+        await log_security_event(
+            "auth.logout",
+            tenant_id=tid,
+            actor_type="user",
+            actor_id=str(uid) if uid is not None else "",
+            actor_label=email,
+            entity_type="session",
+            entity_id=jti[:24],
+            ip_address=_get_client_ip(request),
+        )
+
+    resp = RedirectResponse(url="/login?logged_out=1", status_code=303)
+    clear_auth_cookies(resp)
     return resp
 
 
@@ -1834,6 +2047,7 @@ async def account_page(
         Si iniciaste sesión en otra computadora o cambiaste de equipo, cierra todas las sesiones abiertas de inmediato.
       </p>
       <form method="post" action="/account/logout-all" style="margin:0;">
+        <input type="hidden" name="csrf_token" value="{html.escape(tenant.get('csrf_token', ''), quote=True)}">
         <button type="submit" class="btn btn-danger">{UI_ICONS["lock"]}<span>Cerrar sesión en todos los dispositivos</span></button>
       </form>
     </div>
@@ -1921,23 +2135,47 @@ async def account_update_password(
         return RedirectResponse(url=f"/account?error={quote(err_pw)}", status_code=303)
     await update_user_password(user["id"], new_password)
     new_sv = int(user.get("session_version", 1)) + 1
-    fresh_tok = _make_session_token(user["id"], user["tenant_id"], user["email"], new_sv)
+    old_jti = tenant.get("session_jti") or ""
+    if old_jti:
+        await revoke_session_jti(old_jti)
+    await inbox_hub.publish_session_revoked(
+        user["tenant_id"], jti=old_jti, user_id=int(user["id"])
+    )
     resp = RedirectResponse(url="/account?saved=Contraseña+actualizada+y+sesiones+anteriores+cerradas", status_code=303)
-    _set_auth_cookie(resp, fresh_tok)
+    await _issue_session_on_response(
+        request, resp, user["id"], user["tenant_id"], user["email"], new_sv
+    )
     return resp
 
 
 @app.post("/account/logout-all")
 async def account_logout_all(
-    request: Request, tenant: dict = Depends(require_current_tenant)
+    request: Request,
+    csrf_token: str = Form(""),
+    tenant: dict = Depends(require_current_tenant),
 ):
-    verify_same_origin(request)
+    jti = tenant.get("session_jti") or ""
+    verify_csrf_protection(request, form_csrf_token=csrf_token, session_jti=jti)
+    if jti:
+        await revoke_session_jti(jti)
     await bump_user_session_version(tenant["user_id"])
+    await inbox_hub.publish_session_revoked(
+        tenant["tenant_id"], jti=jti, user_id=int(tenant["user_id"])
+    )
+    await log_security_event(
+        "auth.logout_all",
+        tenant_id=tenant["tenant_id"],
+        actor_type="user",
+        actor_id=str(tenant["user_id"]),
+        actor_label=tenant["user_email"],
+        entity_type="session",
+        ip_address=_get_client_ip(request),
+    )
     resp = RedirectResponse(
-        url="/login?info=Se+cerraron+todas+tus+sesiones+activas+en+todos+los+dispositivos",
+        url="/login?logged_out=1&info=Se+cerraron+todas+tus+sesiones+activas+en+todos+los+dispositivos",
         status_code=303,
     )
-    resp.delete_cookie(COOKIE_NAME)
+    clear_auth_cookies(resp)
     return resp
 
 
@@ -2125,7 +2363,13 @@ async def team_page(
     """
     resp = HTMLResponse(content=_shell(tenant, "team", "Equipo y Accesos", body))
     if last_invite_link:
-        resp.delete_cookie(LAST_INVITE_COOKIE)
+        resp.delete_cookie(
+            key=LAST_INVITE_COOKIE,
+            path="/",
+            secure=IS_PRODUCTION,
+            httponly=True,
+            samesite="lax",
+        )
     return resp
 
 
@@ -2199,7 +2443,13 @@ async def team_create(
     )
     resp = RedirectResponse(url="/team?saved=Invitación+creada+correctamente", status_code=303)
     resp.set_cookie(
-        key=LAST_INVITE_COOKIE, value=invite_url, httponly=True, secure=IS_PRODUCTION, samesite="lax", max_age=120
+        key=LAST_INVITE_COOKIE,
+        value=invite_url,
+        path="/",
+        httponly=True,
+        secure=IS_PRODUCTION,
+        samesite="lax",
+        max_age=120,
     )
     return resp
 
@@ -3850,7 +4100,18 @@ CRM_PIPELINE_JS = """
 
     var ws = null;
     var pingTimer = null;
+    var wsReconnectTimer = null;
+    var crmAuthStopped = false;
     var reconnectDelay = 1500;
+
+    function stopRealtimeCrm() {
+      crmAuthStopped = true;
+      if (fetchTimer) { clearTimeout(fetchTimer); fetchTimer = null; }
+      if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+      if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+      if (ws) { try { ws.close(1000, "logout"); } catch (e) {} }
+    }
+    if (window.__algAuth) window.__algAuth.onLogout(stopRealtimeCrm);
 
     function setWsBadge(ok) {
       if (!wsBadge) return;
@@ -3866,9 +4127,11 @@ CRM_PIPELINE_JS = """
     }
 
     function connectWs() {
+      if (crmAuthStopped || (window.__algAuth && window.__algAuth.isLoggingOut)) return;
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
       var proto = window.location.protocol === "https:" ? "wss://" : "ws://";
       try { ws = new WebSocket(proto + window.location.host + "/ws/inbox"); } catch (e) { setWsBadge(false); return; }
+      if (window.__algAuth) window.__algAuth.registerWs(ws);
       ws.onopen = function() {
         reconnectDelay = 1500;
         setWsBadge(true);
@@ -3876,6 +4139,7 @@ CRM_PIPELINE_JS = """
         pingTimer = setInterval(function() {
           if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send("ping"); } catch (e) {} }
         }, 25000);
+        if (window.__algAuth) window.__algAuth.registerTimer(pingTimer);
       };
       ws.onmessage = function(ev) {
         try {
@@ -3892,12 +4156,27 @@ CRM_PIPELINE_JS = """
           }
         } catch (e) {}
       };
-      ws.onclose = function() {
+      ws.onclose = function(ev) {
         setWsBadge(false);
+        if (window.__algAuth && ws) window.__algAuth.unregisterWs(ws);
         if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+        var closeCode = ev ? ev.code : 0;
+        if (
+          crmAuthStopped ||
+          (window.__algAuth && window.__algAuth.isLoggingOut) ||
+          closeCode === 4401 ||
+          closeCode === 4403 ||
+          closeCode === 1008
+        ) {
+          stopRealtimeCrm();
+          if (closeCode === 4401 && window.__algAuth) {
+            window.__algAuth.redirectToLogin("/login");
+          }
+          return;
+        }
         var wait = reconnectDelay;
         reconnectDelay = Math.min(reconnectDelay * 1.7, 15000);
-        setTimeout(connectWs, wait);
+        wsReconnectTimer = setTimeout(connectWs, wait);
       };
       ws.onerror = function() { try { ws.close(); } catch (e) {} };
     }

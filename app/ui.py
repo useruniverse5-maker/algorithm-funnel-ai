@@ -1,4 +1,5 @@
 import html
+import json
 from app.auth_helpers import safe_avatar_src
 from app.config import FREE_TRIAL_DAYS
 from app.core.permissions import has_permission, normalize_role
@@ -1086,6 +1087,259 @@ def password_input_html(
     )
 
 
+AUTH_PAGE_GUARD_SCRIPT = """
+<script>
+  (function() {
+    var CHANNEL_NAME = "alg_auth_sync";
+    var STORAGE_KEY = "alg_auth_event";
+
+    function clearClientSessionState() {
+      try { sessionStorage.removeItem("inbox_active_key"); } catch (e) {}
+      try { sessionStorage.clear(); } catch (e) {}
+    }
+
+    function broadcastLogoutEvent() {
+      var payload = { type: "logout", ts: Date.now() };
+      try {
+        if (typeof BroadcastChannel !== "undefined") {
+          var bc = new BroadcastChannel(CHANNEL_NAME);
+          bc.postMessage(payload);
+          bc.close();
+        }
+      } catch (e) {}
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      } catch (e) {}
+    }
+
+    try {
+      var params = new URLSearchParams(window.location.search || "");
+      if (params.get("logged_out") === "1") {
+        clearClientSessionState();
+        broadcastLogoutEvent();
+        if (window.history && typeof window.history.replaceState === "function") {
+          params.delete("logged_out");
+          var qs = params.toString();
+          var cleanUrl = window.location.pathname + (qs ? ("?" + qs) : "");
+          window.history.replaceState(null, "", cleanUrl);
+        }
+      }
+    } catch (e) {}
+
+    window.addEventListener("pageshow", function(ev) {
+      var navEntries = (window.performance && window.performance.getEntriesByType)
+        ? window.performance.getEntriesByType("navigation")
+        : [];
+      var isBf = !!(ev && ev.persisted) || (navEntries.length > 0 && navEntries[0].type === "back_forward");
+      if (!isBf) return;
+      if (window.location.pathname !== "/login" && window.location.pathname !== "/signup") return;
+      fetch("/api/v1/auth/session", { method: "GET", cache: "no-store", credentials: "same-origin" })
+        .then(function(r) { return r.ok ? r.json() : null; })
+        .then(function(data) {
+          if (data && data.authenticated) {
+            window.location.replace(data.onboarding_completed ? "/inbox" : "/onboarding");
+          }
+        })
+        .catch(function() {});
+    });
+  })();
+</script>
+"""
+
+
+def build_session_guard_script(user_id: int | str = "", tenant_id: str = "") -> str:
+    uid_js = json.dumps(str(user_id or ""))
+    tid_js = json.dumps(str(tenant_id or ""))
+    return f"""
+<script>
+  (function() {{
+    var EXPECTED_UID = {uid_js};
+    var EXPECTED_TID = {tid_js};
+    var CHANNEL_NAME = "alg_auth_sync";
+    var STORAGE_KEY = "alg_auth_event";
+    var sockets = [];
+    var timers = [];
+    var logoutCallbacks = [];
+    var redirecting = false;
+    var bc = null;
+
+    function clearClientSessionState() {{
+      try {{ sessionStorage.removeItem("inbox_active_key"); }} catch (e) {{}}
+      try {{ sessionStorage.clear(); }} catch (e) {{}}
+    }}
+
+    function stopAll() {{
+      authApi.isLoggingOut = true;
+      for (var i = 0; i < logoutCallbacks.length; i++) {{
+        try {{ logoutCallbacks[i](); }} catch (e) {{}}
+      }}
+      for (var j = 0; j < timers.length; j++) {{
+        try {{ clearInterval(timers[j]); clearTimeout(timers[j]); }} catch (e) {{}}
+      }}
+      timers = [];
+      for (var k = 0; k < sockets.length; k++) {{
+        try {{
+          if (sockets[k] && sockets[k].readyState <= 1) {{
+            sockets[k].close(1000, "client_logout");
+          }}
+        }} catch (e) {{}}
+      }}
+      sockets = [];
+      clearClientSessionState();
+    }}
+
+    function redirectToLogin(targetUrl) {{
+      if (redirecting) return;
+      redirecting = true;
+      try {{ document.documentElement.style.visibility = "hidden"; }} catch (e) {{}}
+      stopAll();
+      window.location.replace(targetUrl || "/login");
+    }}
+
+    function postSync(payload) {{
+      try {{
+        if (bc) bc.postMessage(payload);
+      }} catch (e) {{}}
+      try {{
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      }} catch (e) {{}}
+    }}
+
+    function broadcastLogout() {{
+      postSync({{ type: "logout", ts: Date.now() }});
+    }}
+
+    function handleSyncMessage(msg) {{
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "logout") {{
+        redirectToLogin("/login");
+      }} else if (msg.type === "session_switched") {{
+        if (EXPECTED_UID && (String(msg.uid || "") !== EXPECTED_UID || String(msg.tid || "") !== EXPECTED_TID)) {{
+          try {{ document.documentElement.style.visibility = "hidden"; }} catch (e) {{}}
+          stopAll();
+          window.location.replace("/inbox");
+        }}
+      }}
+    }}
+
+    try {{
+      if (typeof BroadcastChannel !== "undefined") {{
+        bc = new BroadcastChannel(CHANNEL_NAME);
+        bc.onmessage = function(ev) {{ handleSyncMessage(ev && ev.data); }};
+      }}
+    }} catch (e) {{}}
+
+    window.addEventListener("storage", function(ev) {{
+      if (!ev || ev.key !== STORAGE_KEY || !ev.newValue) return;
+      try {{
+        handleSyncMessage(JSON.parse(ev.newValue));
+      }} catch (e) {{}}
+    }});
+
+    var authApi = {{
+      isLoggingOut: false,
+      expectedUid: EXPECTED_UID,
+      expectedTid: EXPECTED_TID,
+      registerWs: function(ws) {{
+        if (ws && sockets.indexOf(ws) === -1) sockets.push(ws);
+      }},
+      unregisterWs: function(ws) {{
+        var idx = sockets.indexOf(ws);
+        if (idx !== -1) sockets.splice(idx, 1);
+      }},
+      registerTimer: function(id) {{
+        if (id != null) timers.push(id);
+      }},
+      onLogout: function(fn) {{
+        if (typeof fn === "function") logoutCallbacks.push(fn);
+      }},
+      stopAll: stopAll,
+      broadcastLogout: broadcastLogout,
+      redirectToLogin: redirectToLogin
+    }};
+    window.__algAuth = authApi;
+
+    // Notify sibling tabs if account switched in this browser
+    if (EXPECTED_UID) {{
+      postSync({{ type: "session_switched", uid: EXPECTED_UID, tid: EXPECTED_TID, ts: Date.now() }});
+    }}
+
+    // Global fetch() 401 guard for all private /api/v1/* calls
+    if (typeof window.fetch === "function") {{
+      var origFetch = window.fetch.bind(window);
+      window.fetch = function(input, init) {{
+        var urlStr = typeof input === "string" ? input : ((input && input.url) || "");
+        var isPrivateApi = urlStr.indexOf("/api/v1/") !== -1 && urlStr.indexOf("/api/v1/auth/login") === -1;
+        return origFetch(input, init).then(function(res) {{
+          if (isPrivateApi && res && res.status === 401 && !authApi.isLoggingOut) {{
+            redirectToLogin("/login");
+          }}
+          return res;
+        }});
+      }};
+    }}
+
+    function verifyLiveSession(hideDuringCheck) {{
+      if (redirecting) return;
+      if (hideDuringCheck) {{
+        try {{ document.documentElement.style.visibility = "hidden"; }} catch (e) {{}}
+      }}
+      fetch("/api/v1/auth/session", {{ method: "GET", cache: "no-store", credentials: "same-origin" }})
+        .then(function(res) {{
+          if (res.status === 401) {{
+            redirectToLogin("/login");
+            return null;
+          }}
+          return res.ok ? res.json() : null;
+        }})
+        .then(function(data) {{
+          if (redirecting) return;
+          if (!data || !data.authenticated) {{
+            redirectToLogin("/login");
+            return;
+          }}
+          if (EXPECTED_UID && (String(data.user_id || "") !== EXPECTED_UID || String(data.tenant_id || "") !== EXPECTED_TID)) {{
+            stopAll();
+            window.location.replace(data.onboarding_completed ? "/inbox" : "/onboarding");
+            return;
+          }}
+          if (hideDuringCheck) {{
+            try {{ document.documentElement.style.visibility = ""; }} catch (e) {{}}
+          }}
+        }})
+        .catch(function() {{
+          if (!redirecting && hideDuringCheck) {{
+            try {{ document.documentElement.style.visibility = ""; }} catch (e) {{}}
+          }}
+        }});
+    }}
+
+    // Anti-bfcache & back/forward navigation guard
+    window.addEventListener("pageshow", function(ev) {{
+      var navEntries = (window.performance && window.performance.getEntriesByType)
+        ? window.performance.getEntriesByType("navigation")
+        : [];
+      var isBackForward = !!(ev && ev.persisted) || (navEntries.length > 0 && navEntries[0].type === "back_forward");
+      if (isBackForward) {{
+        verifyLiveSession(true);
+      }}
+    }});
+
+    // Intercept logout forms to close WS, wipe sessionStorage, and sync all open tabs
+    document.addEventListener("submit", function(ev) {{
+      var form = ev.target;
+      if (!form || !form.getAttribute) return;
+      var act = (form.getAttribute("action") || "").trim();
+      if (act === "/logout" || act === "/account/logout-all") {{
+        stopAll();
+        broadcastLogout();
+      }}
+    }}, true);
+  }})();
+</script>
+"""
+
+
 def render_auth_shell(title: str, form_card_html: str, extra_scripts: str = "") -> str:
     chk = UI_ICONS["check"]
     return f"""
@@ -1127,6 +1381,7 @@ def render_auth_shell(title: str, form_card_html: str, extra_scripts: str = "") 
         </section>
       </main>
       {PASSWORD_TOGGLE_SCRIPT}
+      {AUTH_PAGE_GUARD_SCRIPT}
       {extra_scripts}
     </body>
     </html>
@@ -1147,6 +1402,9 @@ def render_app_shell(
     has_active_plan: bool = True,
     plan_label: str = "",
     vip_setup_status: str = "none",
+    user_id: int | str = "",
+    tenant_id: str = "",
+    csrf_token: str = "",
 ) -> str:
     role = normalize_role(user_role)
     display_name = (user_name or user_email.split("@")[0].title())[:40]
@@ -1277,6 +1535,7 @@ def render_app_shell(
       {BRAND_HEAD_ASSETS}
       {THEME_INIT_SCRIPT}
       {SAAS_CSS}
+      {build_session_guard_script(user_id=user_id, tenant_id=tenant_id)}
     </head>
     <body>
       <header class="mobile-topbar">
@@ -1323,6 +1582,7 @@ def render_app_shell(
             </a>
             <button type="button" id="themeToggleBtn" class="btn btn-ghost" style="width:100%;font-size:12px;">{UI_ICONS["moon"]}<span>Modo oscuro</span></button>
             <form method="post" action="/logout" style="margin:0;">
+              <input type="hidden" name="csrf_token" value="{html.escape(csrf_token, quote=True)}">
               <button type="submit" class="btn btn-ghost" style="width:100%;font-size:12px;color:var(--danger);">{UI_ICONS["logout"]}<span>Cerrar sesión</span></button>
             </form>
           </div>
