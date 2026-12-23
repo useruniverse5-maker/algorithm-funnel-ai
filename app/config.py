@@ -71,20 +71,36 @@ STRIPE_PRICE_STARTER_ANNUAL = os.getenv("STRIPE_PRICE_STARTER_ANNUAL", "").strip
 STRIPE_PRICE_GROWTH_ANNUAL = os.getenv("STRIPE_PRICE_GROWTH_ANNUAL", "").strip()
 STRIPE_PRICE_AGENCY_ANNUAL = os.getenv("STRIPE_PRICE_AGENCY_ANNUAL", "").strip()
 
-# Configuración Inicial Llave en Mano por Especialistas ($1,000 USD / equivalente MXN)
-VIP_SETUP_PRICE_USD = int(os.getenv("VIP_SETUP_PRICE_USD", "1000") or 1000)
-VIP_SETUP_PRICE_MXN = int(os.getenv("VIP_SETUP_PRICE_MXN", "19500") or 19500)
+# Configuración Inicial Llave en Mano por Especialistas (3 Niveles)
+VIP_SETUP_CHICO_USD = int(os.getenv("VIP_SETUP_CHICO_USD", os.getenv("VIP_SETUP_PRICE_USD", "1000")) or 1000)
+VIP_SETUP_CHICO_MXN = int(os.getenv("VIP_SETUP_CHICO_MXN", os.getenv("VIP_SETUP_PRICE_MXN", "19500")) or 19500)
+VIP_SETUP_MEDIANO_USD = int(os.getenv("VIP_SETUP_MEDIANO_USD", "2200") or 2200)
+VIP_SETUP_MEDIANO_MXN = int(os.getenv("VIP_SETUP_MEDIANO_MXN", "42000") or 42000)
+VIP_SETUP_ENTERPRISE_USD = int(os.getenv("VIP_SETUP_ENTERPRISE_USD", "3850") or 3850)
+VIP_SETUP_ENTERPRISE_MXN = int(os.getenv("VIP_SETUP_ENTERPRISE_MXN", "75000") or 75000)
+
+# Backwards compatibility aliases
+VIP_SETUP_PRICE_USD = VIP_SETUP_CHICO_USD
+VIP_SETUP_PRICE_MXN = VIP_SETUP_CHICO_MXN
 VIP_SETUP_PRICE_EUR = int(os.getenv("VIP_SETUP_PRICE_EUR", "950") or 950)
-STRIPE_PRICE_VIP_SETUP_USD = os.getenv("STRIPE_PRICE_VIP_SETUP_USD", "").strip()
-STRIPE_PRICE_VIP_SETUP_MXN = os.getenv("STRIPE_PRICE_VIP_SETUP_MXN", "").strip()
+
+STRIPE_PRICE_VIP_CHICO_USD = os.getenv("STRIPE_PRICE_VIP_CHICO_USD", os.getenv("STRIPE_PRICE_VIP_SETUP_USD", "")).strip()
+STRIPE_PRICE_VIP_CHICO_MXN = os.getenv("STRIPE_PRICE_VIP_CHICO_MXN", os.getenv("STRIPE_PRICE_VIP_SETUP_MXN", "")).strip()
+STRIPE_PRICE_VIP_MEDIANO_USD = os.getenv("STRIPE_PRICE_VIP_MEDIANO_USD", "").strip()
+STRIPE_PRICE_VIP_MEDIANO_MXN = os.getenv("STRIPE_PRICE_VIP_MEDIANO_MXN", "").strip()
+STRIPE_PRICE_VIP_ENTERPRISE_USD = os.getenv("STRIPE_PRICE_VIP_ENTERPRISE_USD", "").strip()
+STRIPE_PRICE_VIP_ENTERPRISE_MXN = os.getenv("STRIPE_PRICE_VIP_ENTERPRISE_MXN", "").strip()
+STRIPE_PRICE_VIP_SETUP_USD = STRIPE_PRICE_VIP_CHICO_USD
+STRIPE_PRICE_VIP_SETUP_MXN = STRIPE_PRICE_VIP_CHICO_MXN
 STRIPE_PRICE_VIP_SETUP_EUR = os.getenv("STRIPE_PRICE_VIP_SETUP_EUR", "").strip()
 
 # Contacto Comercial / Ventas Asistidas y Superadmin de Plataforma
 SALES_WHATSAPP_NUMBER = "".join(
-    ch for ch in os.getenv("SALES_WHATSAPP_NUMBER", "").strip() if ch.isdigit()
+    ch for ch in os.getenv("SALES_WHATSAPP_NUMBER", "525568910731").strip() if ch.isdigit()
 )
+SALES_WHATSAPP_DISPLAY = os.getenv("SALES_WHATSAPP_DISPLAY", "+52 55 6891 0731").strip()
 SALES_CONTACT_EMAIL = os.getenv(
-    "SALES_CONTACT_EMAIL", SMTP_FROM_EMAIL or "comercial@algorithmsoluciones.com"
+    "SALES_CONTACT_EMAIL", "comercial@algorithmsoluciones.com"
 ).strip()
 SUPERADMIN_EMAILS: set[str] = {
     e.strip().lower()

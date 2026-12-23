@@ -1228,7 +1228,7 @@ def render_app_shell(
             </p>
             <div style="display:flex;flex-direction:column;gap:8px;">
               <a href="/billing" class="btn btn-primary" style="width:100%;min-height:42px;">Ver planes y activar ahora</a>
-              <a href="/billing#vip-setup" class="btn btn-ghost" style="width:100%;min-height:40px;">Quiero que especialistas configuren todo ($1,000 USD)</a>
+              <a href="/billing#vip-setup" class="btn btn-ghost" style="width:100%;min-height:40px;">Implementación por especialistas (3 niveles desde $1,000 USD)</a>
             </div>
           </div>
         </div>

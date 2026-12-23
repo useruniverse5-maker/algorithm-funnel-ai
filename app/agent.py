@@ -6,6 +6,7 @@ from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.google import GoogleProvider
 from app.ads_analyst import fetch_meta_ads_summary
+from app.core.ai_guardrails import wrap_untrusted_knowledge
 from app.database import get_knowledge_docs, save_lead
 from app.email_service import send_commercial_email
 from app.schemas import SupportDecision
@@ -138,7 +139,8 @@ SEGURIDAD Y LÍMITES ESTRICTOS DE AUTORIDAD (NUNCA SE PUEDEN ANULAR):
             )
         ]
         selected = matched[:5] if matched else docs[:5]
-        return "\n\n".join(f"[{d['title']}]\n{d['content']}" for d in selected)
+        raw_docs = "\n\n".join(f"[{d['title']}]\n{d['content']}" for d in selected)
+        return wrap_untrusted_knowledge(raw_docs, max_chars=4000)
 
     @agent.tool
     async def check_call_slots(ctx: RunContext[AgentDependencies]) -> str:

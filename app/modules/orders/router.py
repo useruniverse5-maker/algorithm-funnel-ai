@@ -1,4 +1,5 @@
 import html
+import re
 import secrets
 from urllib.parse import quote, urlencode
 from fastapi import APIRouter, Depends, Form, Query, Request
@@ -73,7 +74,10 @@ async def export_accountant_csv(
             "sort_by": sort_by,
         },
     )
-    filename = f"ventas_cobros_{tenant['tenant_id']}_{date_from or 'inicio'}_{date_to or 'hoy'}.csv"
+    safe_tid = re.sub(r"[^a-zA-Z0-9_-]", "", tenant["tenant_id"])[:40] or "empresa"
+    safe_from = re.sub(r"[^0-9-]", "", date_from)[:10] or "inicio"
+    safe_to = re.sub(r"[^0-9-]", "", date_to)[:10] or "hoy"
+    filename = f"ventas_cobros_{safe_tid}_{safe_from}_{safe_to}.csv"
     return Response(
         content=csv_bytes,
         media_type="text/csv; charset=utf-8",

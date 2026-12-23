@@ -3,17 +3,16 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, Form, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from app.billing import (
-    VIP_SETUP_AMOUNTS,
+    VIP_SETUP_TIERS,
     build_sales_whatsapp_url,
     create_vip_setup_checkout_redirect,
     is_stripe_checkout_ready,
+    normalize_vip_tier,
     resolve_vip_setup_price_id,
 )
 from app.config import (
     SALES_CONTACT_EMAIL,
-    SALES_WHATSAPP_NUMBER,
-    VIP_SETUP_PRICE_MXN,
-    VIP_SETUP_PRICE_USD,
+    SALES_WHATSAPP_DISPLAY,
 )
 from app.core.audit import log_audit_event
 from app.core.deps import (
@@ -31,9 +30,12 @@ from app.core.quotas import (
     has_active_subscription,
     normalize_currency,
 )
+from app.core.security_audit_engine import run_security_audit
 from app.database import (
     complete_tenant_onboarding,
     list_all_tenants_for_superadmin,
+    list_recent_security_alerts,
+    list_security_audit_reports,
     superadmin_update_tenant,
     update_tenant_vip_setup,
 )
@@ -103,54 +105,76 @@ VIP_STATUS_META = {
     "completed": ("Implementación completada", "rgba(16, 185, 129, 0.24)", "#6ee7b7"),
 }
 
+VIP_TIER_LABELS = {
+    "none": "Ninguno",
+    "chico": "Nivel 1 — Negocio Chico ($1,000 USD)",
+    "mediano": "Nivel 2 — Negocio Mediano ($2,200 USD)",
+    "enterprise": "Nivel 3 — Enterprise ($75,000 MXN)",
+}
+
 
 def render_vip_setup_card(tenant: dict, default_currency: str = "USD", compact: bool = False) -> str:
-    curr = normalize_currency(default_currency)
+    """Renderiza la escalera de 3 niveles de Configuración Inicial Llave en Mano por Especialistas."""
+    curr = "MXN" if (default_currency or "").strip().upper() == "MXN" else "USD"
     vip_status = (tenant.get("vip_setup_status") or "none").strip().lower()
+    vip_tier_active = (tenant.get("vip_setup_tier") or "none").strip().lower()
     st_label, st_bg, st_fg = VIP_STATUS_META.get(vip_status, VIP_STATUS_META["none"])
-    usd_lbl = f"${VIP_SETUP_PRICE_USD:,} USD"
-    mxn_lbl = f"${VIP_SETUP_PRICE_MXN:,} MXN"
-    wa_url = build_sales_whatsapp_url(
-        tenant, f"Configuración Inicial Llave en Mano ({usd_lbl} / {mxn_lbl})"
-    )
-    wa_btn_lbl = (
-        "Agendar por WhatsApp con un especialista"
-        if SALES_WHATSAPP_NUMBER
-        else "Hablar con un especialista por correo"
-    )
-    stripe_ready = is_stripe_checkout_ready() and bool(resolve_vip_setup_price_id(curr))
     chk = UI_ICONS["check"]
 
+    status_banner = ""
     if vip_status in {"paid", "completed"}:
-        cta_block = f"""
-        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 14px;border-radius:10px;background:rgba(16,185,129,0.14);border:1px solid rgba(16,185,129,0.34);">
-          <strong style="color:#6ee7b7;font-size:13.5px;">Estado de tu Configuración Llave en Mano: {html.escape(st_label)}</strong>
-          <a href="{html.escape(wa_url, quote=True)}" target="_blank" rel="noopener" class="btn btn-ghost" style="margin-left:auto;background:rgba(255,255,255,0.08);color:#fff;border-color:rgba(255,255,255,0.2);">Contactar a mi especialista</a>
+        tier_lbl = VIP_TIER_LABELS.get(vip_tier_active, "Implementación Llave en Mano")
+        wa_support = build_sales_whatsapp_url(tenant, f"Seguimiento de {tier_lbl}")
+        status_banner = f"""
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 14px;border-radius:10px;background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.38);margin-bottom:16px;">
+          <strong style="color:#6ee7b7;font-size:13.5px;">Tu paquete contratado: {html.escape(tier_lbl)} · {html.escape(st_label)}</strong>
+          <a href="{html.escape(wa_support, quote=True)}" target="_blank" rel="noopener" class="btn btn-ghost" style="margin-left:auto;background:rgba(255,255,255,0.08);color:#fff;border-color:rgba(255,255,255,0.22);min-height:36px;">WhatsApp especialista ({html.escape(SALES_WHATSAPP_DISPLAY)})</a>
         </div>
         """
-    else:
-        usd_sel = " selected" if curr == "USD" else ""
-        mxn_sel = " selected" if curr == "MXN" else ""
-        eur_sel = " selected" if curr == "EUR" else ""
-        pay_btn_txt = (
-            "Pagar configuración única con tarjeta"
-            if stripe_ready
-            else "Solicitar enlace de pago / activación VIP"
+
+    tier_cards = ""
+    for t_key in ("chico", "mediano", "enterprise"):
+        t = VIP_SETUP_TIERS[t_key]
+        is_featured = t_key == "mediano"
+        is_owned = vip_tier_active == t_key and vip_status in {"paid", "completed"}
+        primary_price = t["price_mxn_label"] if curr == "MXN" else t["price_usd_label"]
+        alt_price = t["price_usd_label"] if curr == "MXN" else t["price_mxn_label"]
+        stripe_ready = is_stripe_checkout_ready() and bool(resolve_vip_setup_price_id(t_key, curr))
+        wa_url = build_sales_whatsapp_url(
+            tenant,
+            f"Configuración Inicial {t['level']} — {t['name']} ({t['price_usd_label']} / {t['price_mxn_label']})",
         )
-        cta_block = f"""
-        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
-          <form method="post" action="/billing/vip-setup-checkout" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0;">
-            <select name="currency" class="select" style="width:auto;min-width:165px;background:#0f2438;color:#ffffff;border-color:rgba(255,255,255,0.22);">
-              <option value="USD"{usd_sel}>USD — {html.escape(usd_lbl)}</option>
-              <option value="MXN"{mxn_sel}>MXN — {html.escape(mxn_lbl)}</option>
-              <option value="EUR"{eur_sel}>EUR — {html.escape(VIP_SETUP_AMOUNTS['EUR'][1])}</option>
-            </select>
-            <button type="submit" class="btn btn-primary" style="background:#27b78d;border-color:#27b78d;color:#052018;font-weight:800;min-height:42px;padding:0 18px;">
-              {html.escape(pay_btn_txt)}
-            </button>
+        feats_html = "".join(
+            f'<li style="display:flex;align-items:flex-start;gap:7px;font-size:12.5px;color:#dbe6f3;line-height:1.45;"><span class="vip-check">{chk}</span><span>{html.escape(feat)}</span></li>'
+            for feat in t["features"]
+        )
+        border_css = "border:2px solid #27b78d;background:rgba(39,183,141,0.10);" if (is_featured or is_owned) else "border:1px solid rgba(255,255,255,0.14);background:rgba(255,255,255,0.05);"
+        pay_label = "Pagar con tarjeta" if stripe_ready else "Solicitar pago único"
+        tier_cards += f"""
+        <div style="{border_css}border-radius:14px;padding:18px;display:flex;flex-direction:column;gap:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="badge" style="background:rgba(39,183,141,0.22);color:#5eead4;">{html.escape(t['level'])}</span>
+            <span class="badge" style="background:rgba(255,255,255,0.1);color:#e2e8f0;">{html.escape('Contratado' if is_owned else t['badge'])}</span>
+          </div>
+          <h3 style="margin:0;font-size:17px;color:#ffffff;">{html.escape(t['name'])}</h3>
+          <div>
+            <div style="font-size:24px;font-weight:800;color:#ffffff;line-height:1.15;" class="tabular">{html.escape(primary_price)}</div>
+            <div style="font-size:12px;color:#5eead4;font-weight:700;margin-top:2px;" class="tabular">o {html.escape(alt_price)} · Pago único</div>
+          </div>
+          <p style="margin:0;font-size:12.5px;color:#b8cbe0;line-height:1.45;">{html.escape(t['summary'])}</p>
+          <ul style="list-style:none;padding:0;margin:4px 0 10px;display:flex;flex-direction:column;gap:7px;flex:1;">{feats_html}</ul>
+          <form method="post" action="/billing/vip-setup-checkout" style="margin:0;display:flex;flex-direction:column;gap:6px;">
+            <input type="hidden" name="tier" value="{t_key}">
+            <div style="display:flex;gap:6px;">
+              <select name="currency" class="select" style="width:92px;min-height:38px;padding:4px 8px;background:#0f2438;color:#ffffff;border-color:rgba(255,255,255,0.22);font-size:12px;">
+                <option value="USD"{" selected" if curr == "USD" else ""}>USD</option>
+                <option value="MXN"{" selected" if curr == "MXN" else ""}>MXN</option>
+              </select>
+              <button type="submit" class="btn btn-primary" style="flex:1;background:#27b78d;border-color:#27b78d;color:#052018;font-weight:800;min-height:38px;font-size:12.5px;">{html.escape(pay_label)}</button>
+            </div>
           </form>
-          <a href="{html.escape(wa_url, quote=True)}" target="_blank" rel="noopener" class="btn btn-ghost" style="background:rgba(255,255,255,0.08);color:#ffffff;border-color:rgba(255,255,255,0.24);min-height:42px;">
-            {html.escape(wa_btn_lbl)}
+          <a href="{html.escape(wa_url, quote=True)}" target="_blank" rel="noopener" class="btn btn-ghost" style="width:100%;background:rgba(255,255,255,0.08);color:#ffffff;border-color:rgba(255,255,255,0.22);min-height:38px;font-size:12px;">
+            WhatsApp ({html.escape(SALES_WHATSAPP_DISPLAY)})
           </a>
         </div>
         """
@@ -158,32 +182,22 @@ def render_vip_setup_card(tenant: dict, default_currency: str = "USD", compact: 
     title_size = "20px" if compact else "22px"
     return f"""
     <section id="vip-setup" class="vip-card">
-      <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:14px;">
-        <div style="max-width:650px;">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:12px;margin-bottom:16px;">
+        <div style="max-width:740px;">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-            <span class="badge" style="background:rgba(39,183,141,0.2);color:#5eead4;border-color:rgba(39,183,141,0.38);">IMPLEMENTACIÓN LLAVE EN MANO</span>
+            <span class="badge" style="background:rgba(39,183,141,0.2);color:#5eead4;border-color:rgba(39,183,141,0.38);">PAGO ÚNICO · HECHO POR ESPECIALISTAS</span>
             <span class="badge" style="background:{st_bg};color:{st_fg};">{html.escape(st_label)}</span>
           </div>
-          <h2 style="margin:0 0 6px;font-size:{title_size};">Configuración Inicial Llave en Mano (Hecho por Especialistas)</h2>
+          <h2 style="margin:0 0 6px;font-size:{title_size};">Configuración Inicial Llave en Mano (3 Niveles)</h2>
           <p style="margin:0;color:#b8cbe0;font-size:13.5px;line-height:1.55;">
-            ¿Prefieres que nuestro equipo técnico y comercial configure toda tu operación de principio a fin y te la entregue probada y lista para vender?
+            Servicio opcional de implementación única (complementario a tu suscripción mensual SaaS). Nuestro equipo diseña, conecta, entrena y te entrega el sistema listo para vender.
           </p>
         </div>
-        <div style="text-align:right;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.14);border-radius:12px;padding:12px 16px;min-width:190px;">
-          <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:#94b0cb;font-weight:700;">Pago único</div>
-          <div style="font-size:26px;font-weight:800;color:#ffffff;line-height:1.15;margin-top:2px;" class="tabular">{html.escape(usd_lbl)}</div>
-          <div style="font-size:12.5px;color:#5eead4;font-weight:700;margin-top:2px;" class="tabular">o {html.escape(mxn_lbl)}</div>
-        </div>
       </div>
-
-      <ul class="vip-list">
-        <li><span class="vip-check">{chk}</span><span>Conexión completa y verificada de tus canales oficiales (WhatsApp Cloud API, Instagram DM, Facebook Messenger y Chat Web).</span></li>
-        <li><span class="vip-check">{chk}</span><span>Entrenamiento personalizado de tu agente de IA con tu catálogo, precios, políticas, tono de marca y base de conocimiento.</span></li>
-        <li><span class="vip-check">{chk}</span><span>Configuración de embudos comerciales automatizados, etapas de CRM y atribución de campañas (Meta Ads / Google Ads).</span></li>
-        <li><span class="vip-check">{chk}</span><span>Pruebas reales extremo a extremo con tu equipo, capacitación ejecutiva y entrega lista para generar ventas desde el día 1.</span></li>
-      </ul>
-
-      {cta_block}
+      {status_banner}
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px;">
+        {tier_cards}
+      </div>
     </section>
     """
 
@@ -260,7 +274,7 @@ async def onboarding_page(
             <div class="onboarding-grid">
               <div>
                 <label style="font-size:12px;font-weight:700;color:var(--muted);display:block;margin-bottom:5px;">Nombre oficial de tu empresa o marca *</label>
-                <input class="input" name="company_name" value="{html.escape(company_val, quote=True)}" placeholder="Ej. IronTruck Logística, Clínica Aura..." required minlength="2" maxlength="80">
+                <input class="input" name="company_name" value="{html.escape(company_val, quote=True)}" placeholder="Ej. Clínica Aura, Distribuidora Norte..." required minlength="2" maxlength="80">
               </div>
               <div>
                 <label style="font-size:12px;font-weight:700;color:var(--muted);display:block;margin-bottom:5px;">Industria / Giro *</label>
@@ -434,7 +448,7 @@ async def onboarding_choose_plan_page(
         </div>
         """
 
-    vip_html = render_vip_setup_card(tenant, default_currency="USD" if bill_curr == "USD" else "MXN", compact=True)
+    vip_html = render_vip_setup_card(tenant, default_currency="MXN" if bill_curr == "MXN" else "USD", compact=True)
 
     page = f"""
     <!DOCTYPE html>
@@ -448,7 +462,7 @@ async def onboarding_choose_plan_page(
       {SAAS_CSS}
     </head>
     <body>
-      <main style="max-width:1080px;margin:0 auto;padding:28px 18px 48px;">
+      <main style="max-width:1120px;margin:0 auto;padding:28px 18px 48px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:22px;">
           {brand_logo_html(30)}
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -460,7 +474,7 @@ async def onboarding_choose_plan_page(
         <div style="margin-bottom:20px;">
           <h1 style="margin:0 0 6px;font-size:28px;">Tu espacio de trabajo para {html.escape(tenant['company_name'])} está listo</h1>
           <p style="margin:0;color:var(--muted);font-size:14.5px;">
-            Elige tu plan mensual para conectar canales oficiales y activar tu asistente de IA, o delega toda la implementación a nuestros especialistas.
+            Elige tu plan mensual para conectar WhatsApp y encender tu asistente IA, o contrata uno de nuestros 3 niveles de Configuración Inicial Llave en Mano por Especialistas.
           </p>
         </div>
 
@@ -469,7 +483,7 @@ async def onboarding_choose_plan_page(
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
             <div>
-              <h2 style="margin:0;font-size:19px;">Planes de suscripción mensual o anual</h2>
+              <h2 style="margin:0;font-size:19px;">Suscripción mensual o anual del SaaS</h2>
               <div style="font-size:12.5px;color:var(--muted);margin-top:2px;">Sin permanencia forzosa. Ahorra hasta 16% en modalidad anual.</div>
             </div>
             <div style="display:flex;gap:6px;align-items:center;">{curr_pills}</div>
@@ -492,11 +506,12 @@ async def onboarding_choose_plan_page(
 @router.post("/billing/vip-setup-checkout")
 async def billing_vip_setup_checkout(
     request: Request,
+    tier: str = Form("chico"),
     currency: str = Form("USD"),
     tenant: dict = Depends(require_permission("billing.manage")),
 ):
     verify_same_origin(request)
-    return create_vip_setup_checkout_redirect(tenant, currency)
+    return create_vip_setup_checkout_redirect(tenant, tier=tier, currency=currency)
 
 
 @router.post("/billing/request-activation")
@@ -512,11 +527,13 @@ async def billing_request_activation(
     clean_curr = normalize_currency(currency)
     clean_notes = notes.strip()[:400]
 
-    if clean_item == "vip_setup" and (tenant.get("vip_setup_status") or "none") == "none":
+    if clean_item.startswith("vip_") and (tenant.get("vip_setup_status") or "none") == "none":
+        req_tier = normalize_vip_tier(clean_item.replace("vip_", "").replace("setup", "chico"))
         await update_tenant_vip_setup(
             tenant["tenant_id"],
             "requested",
-            notes=f"Solicitud asistida ({clean_curr}): {clean_notes}" if clean_notes else f"Solicitud asistida ({clean_curr})",
+            vip_setup_tier=req_tier,
+            notes=f"Solicitud asistida ({req_tier} · {clean_curr}): {clean_notes}" if clean_notes else f"Solicitud asistida ({req_tier} · {clean_curr})",
         )
 
     await log_audit_event(
@@ -555,10 +572,97 @@ async def billing_request_activation(
 
 @router.get("/superadmin", response_class=HTMLResponse)
 async def superadmin_panel_page(
+    tab: str = Query("tenants"),
     saved: str = Query(""),
     error: str = Query(""),
     tenant: dict = Depends(require_superadmin),
 ):
+    active_subtab = "security" if tab == "security" else "tenants"
+    tabs_nav = f"""
+    <div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap;">
+      <a href="/superadmin?tab=tenants" class="btn {'btn-primary' if active_subtab == 'tenants' else 'btn-ghost'}" style="min-height:38px;">Empresas y Planes</a>
+      <a href="/superadmin?tab=security" class="btn {'btn-primary' if active_subtab == 'security' else 'btn-ghost'}" style="min-height:38px;">{UI_ICONS['shield']}<span>Seguridad y Auditoría</span></a>
+    </div>
+    """
+
+    if active_subtab == "security":
+        reports = await list_security_audit_reports(limit=10)
+        alerts = await list_recent_security_alerts(limit=20)
+        latest = reports[0] if reports else None
+        overall = (latest or {}).get("overall_status", "SIN EJECUTAR")
+        st_col = "var(--brand)" if overall == "PASS" else ("var(--warning)" if overall in {"WARN", "ALERT"} else "var(--danger)")
+
+        findings_html = ""
+        if latest and latest.get("findings_json"):
+            for f in latest["findings_json"]:
+                sev = f.get("severity", "INFO")
+                sc = "var(--danger)" if sev == "CRITICAL" else ("var(--warning)" if sev in {"HIGH", "MEDIUM"} else "var(--info)")
+                findings_html += (
+                    f"<div style='padding:10px 12px;border:1px solid var(--border);border-radius:10px;margin-bottom:8px;background:var(--card-2);'>"
+                    f"<div style='display:flex;justify-content:space-between;gap:8px;'><strong>{html.escape(f.get('title', ''))}</strong>"
+                    f"<span class='badge' style='color:{sc};'>{html.escape(sev)} · {html.escape(f.get('category', ''))}</span></div>"
+                    f"<div style='font-size:12.5px;color:var(--muted);margin-top:4px;'>{html.escape(f.get('detail', ''))}</div></div>"
+                )
+        else:
+            findings_html = "<p style='color:var(--brand);font-size:13.5px;margin:0;font-weight:600;'>Sin hallazgos críticos ni anomalías detectadas en la última auditoría.</p>"
+
+        rep_rows = "".join(
+            f"<tr><td>#{r['id']}</td><td>{html.escape(r['created_label'])}</td><td>{html.escape(r['triggered_by'])}</td>"
+            f"<td><strong>{html.escape(r['overall_status'])}</strong></td>"
+            f"<td>{r['critical_count']} / {r['high_count']} / {r['medium_count']}</td></tr>"
+            for r in reports
+        ) or "<tr><td colspan='5' style='color:var(--muted);'>Aún no hay reportes guardados. Ejecuta tu primera auditoría arriba.</td></tr>"
+
+        alert_rows = "".join(
+            f"<tr><td>{html.escape(a['created_label'])}</td><td><code>{html.escape(a['action'])}</code></td>"
+            f"<td>{html.escape(a['tenant_id'] or '—')}</td><td>{html.escape(a['actor_label'] or '—')}</td>"
+            f"<td>{html.escape(a['ip_address'] or '—')}</td></tr>"
+            for a in alerts
+        ) or "<tr><td colspan='5' style='color:var(--muted);'>Sin alertas de seguridad recientes.</td></tr>"
+
+        body = f"""
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
+          <div>
+            <h1 style="margin:0;font-size:24px;">Seguridad y Auditoría Continua</h1>
+            <p style="margin:4px 0 0;color:var(--muted);font-size:13.5px;">Monitoreo permanente exclusivo de Superadmin: integridad de paywall, Superadmin, logins fallidos, webhooks e IA.</p>
+          </div>
+          <form method="post" action="/superadmin/security/run-audit" style="margin:0;">
+            <button type="submit" class="btn btn-primary">{UI_ICONS['shield']}<span>Ejecutar auditoría ahora</span></button>
+          </form>
+        </div>
+        {tabs_nav}
+        {notice_box(saved, "ok")}{notice_box(error, "err")}
+
+        <div class="kpi-grid">
+          <div class="kpi-card"><div class="kpi-lbl">Estado general</div><div class="kpi-val" style="color:{st_col};">{html.escape(overall)}</div></div>
+          <div class="kpi-card"><div class="kpi-lbl">Críticas</div><div class="kpi-val" style="color:var(--danger);">{(latest or {}).get('critical_count', 0)}</div></div>
+          <div class="kpi-card"><div class="kpi-lbl">Altas</div><div class="kpi-val" style="color:var(--warning);">{(latest or {}).get('high_count', 0)}</div></div>
+          <div class="kpi-card"><div class="kpi-lbl">Logins fallidos (24h)</div><div class="kpi-val">{((latest or {}).get('metrics_json') or {}).get('failed_logins_24h', 0)}</div></div>
+        </div>
+
+        <div class="card">
+          <h3 style="margin-top:0;">Hallazgos de la última auditoría ({html.escape((latest or {}).get('created_label', '—'))})</h3>
+          {findings_html}
+        </div>
+
+        <div class="card">
+          <h3 style="margin-top:0;">Historial de auditorías programadas y manuales</h3>
+          <div class="table-wrap"><table class="clean">
+            <thead><tr><th>ID</th><th>Fecha UTC</th><th>Origen</th><th>Estado</th><th>Crít / Alt / Med</th></tr></thead>
+            <tbody>{rep_rows}</tbody>
+          </table></div>
+        </div>
+
+        <div class="card">
+          <h3 style="margin-top:0;">Eventos críticos de seguridad recientes</h3>
+          <div class="table-wrap"><table class="clean">
+            <thead><tr><th>Fecha UTC</th><th>Evento</th><th>Empresa</th><th>Actor</th><th>IP</th></tr></thead>
+            <tbody>{alert_rows}</tbody>
+          </table></div>
+        </div>
+        """
+        return HTMLResponse(content=shell(tenant, "superadmin", "Seguridad y Auditoría", body))
+
     rows = await list_all_tenants_for_superadmin()
     total_tenants = len(rows)
     active_subs = sum(1 for r in rows if (r.get("subscription_status") or "").lower() in {"active", "trialing"} and (r.get("plan_tier") or "").lower() in {"starter", "growth", "agency"})
@@ -575,6 +679,7 @@ async def superadmin_panel_page(
         plan_v = (r.get("plan_tier") or "none").lower()
         sub_v = (r.get("subscription_status") or "inactive").lower()
         vip_v = (r.get("vip_setup_status") or "none").lower()
+        vip_tier_v = (r.get("vip_setup_tier") or "none").lower()
         ob_ok = bool(r.get("onboarding_completed"))
         quota_v = str(r.get("monthly_quota_override") or "")
         notes_v = r.get("vip_setup_notes") or ""
@@ -600,16 +705,22 @@ async def superadmin_panel_page(
             <form method="post" action="/superadmin/tenant/update" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px;align-items:center;margin:0;">
               <input type="hidden" name="target_tenant_id" value="{html.escape(tid, quote=True)}">
               <select name="plan_tier" class="select" style="padding:5px 8px;min-height:34px;font-size:12px;">
-                {_opt(plan_v, "none", "Plan: Sin plan")}
-                {_opt(plan_v, "starter", "Plan: Starter")}
-                {_opt(plan_v, "growth", "Plan: Growth")}
-                {_opt(plan_v, "agency", "Plan: Agency")}
+                {_opt(plan_v, "none", "SaaS: Sin plan")}
+                {_opt(plan_v, "starter", "SaaS: Starter")}
+                {_opt(plan_v, "growth", "SaaS: Growth")}
+                {_opt(plan_v, "agency", "SaaS: Agency")}
               </select>
               <select name="subscription_status" class="select" style="padding:5px 8px;min-height:34px;font-size:12px;">
                 {_opt(sub_v, "inactive", "Estado: Inactiva")}
                 {_opt(sub_v, "active", "Estado: Activa")}
                 {_opt(sub_v, "past_due", "Estado: Pago vencido")}
                 {_opt(sub_v, "canceled", "Estado: Cancelada")}
+              </select>
+              <select name="vip_setup_tier" class="select" style="padding:5px 8px;min-height:34px;font-size:12px;">
+                {_opt(vip_tier_v, "none", "Impl.: Ninguno")}
+                {_opt(vip_tier_v, "chico", "Impl.: Nivel 1 Chico")}
+                {_opt(vip_tier_v, "mediano", "Impl.: Nivel 2 Mediano")}
+                {_opt(vip_tier_v, "enterprise", "Impl.: Nivel 3 Enterprise")}
               </select>
               <select name="vip_setup_status" class="select" style="padding:5px 8px;min-height:34px;font-size:12px;">
                 {_opt(vip_v, "none", "VIP: No contratado")}
@@ -629,19 +740,20 @@ async def superadmin_panel_page(
         """
 
     body = f"""
-    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:16px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
       <div>
         <h1 style="margin:0;font-size:24px;">Control Superadmin — Algorithm Growth OS</h1>
-        <p style="margin:4px 0 0;color:var(--muted);font-size:13.5px;">Activa planes manualmente (transferencia / SPEI), controla cuotas IA y gestiona implementaciones Llave en Mano.</p>
+        <p style="margin:4px 0 0;color:var(--muted);font-size:13.5px;">Activa planes manualmente (transferencia / SPEI), asigna niveles de implementación inicial y audita la seguridad de toda la plataforma.</p>
       </div>
-      <span class="role-pill role-super" style="font-size:12px;padding:4px 12px;">Acceso Superadmin verificado</span>
+      <span class="role-pill role-super" style="font-size:12px;padding:4px 12px;">Superadmin: {html.escape(tenant['user_email'])}</span>
     </div>
+    {tabs_nav}
     {notice_box(saved, "ok")}{notice_box(error, "err")}
 
     <div class="kpi-grid">
       <div class="kpi-card"><div class="kpi-lbl">Empresas registradas</div><div class="kpi-val">{total_tenants}</div></div>
       <div class="kpi-card"><div class="kpi-lbl">Suscripciones activas</div><div class="kpi-val" style="color:var(--brand);">{active_subs}</div></div>
-      <div class="kpi-card"><div class="kpi-lbl">VIP Setup pagados/listos</div><div class="kpi-val" style="color:var(--info);">{vip_paid}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">Implementaciones VIP</div><div class="kpi-val" style="color:var(--info);">{vip_paid}</div></div>
       <div class="kpi-card"><div class="kpi-lbl">Respuestas IA este mes</div><div class="kpi-val">{total_ai}</div></div>
     </div>
 
@@ -652,7 +764,7 @@ async def superadmin_panel_page(
             <tr>
               <th style="min-width:220px;">Empresa / Dueño</th>
               <th style="min-width:170px;">Onboarding y uso</th>
-              <th style="min-width:460px;">Control de plan, suscripción y Configuración VIP</th>
+              <th style="min-width:500px;">Control de plan SaaS y Configuración Inicial (3 niveles)</th>
             </tr>
           </thead>
           <tbody>{table_rows or '<tr><td colspan="3" style="color:var(--muted);">No hay empresas registradas.</td></tr>'}</tbody>
@@ -663,12 +775,30 @@ async def superadmin_panel_page(
     return HTMLResponse(content=shell(tenant, "superadmin", "Control Superadmin", body))
 
 
+@router.post("/superadmin/security/run-audit")
+async def superadmin_run_security_audit(
+    request: Request,
+    tenant: dict = Depends(require_superadmin),
+):
+    verify_same_origin(request)
+    report = await run_security_audit(triggered_by=f"superadmin:{tenant['user_email']}", save_to_db=True)
+    summary_msg = (
+        f"Auditoría completada — Estado: {report['overall_status']} "
+        f"({report['critical_count']} críticas, {report['high_count']} altas)"
+    )
+    return RedirectResponse(
+        url=f"/superadmin?tab=security&saved={quote(summary_msg)}",
+        status_code=303,
+    )
+
+
 @router.post("/superadmin/tenant/update")
 async def superadmin_update_tenant_route(
     request: Request,
     target_tenant_id: str = Form(...),
     plan_tier: str = Form("none"),
     subscription_status: str = Form("inactive"),
+    vip_setup_tier: str = Form("none"),
     vip_setup_status: str = Form("none"),
     vip_setup_notes: str = Form(""),
     monthly_quota_override: str = Form(""),
@@ -685,6 +815,7 @@ async def superadmin_update_tenant_route(
         plan_tier=plan_tier.strip().lower(),
         subscription_status=subscription_status.strip().lower(),
         vip_setup_status=vip_setup_status.strip().lower(),
+        vip_setup_tier=vip_setup_tier.strip().lower(),
         vip_setup_notes=vip_setup_notes,
         monthly_quota_override=quota_int,
         onboarding_completed=bool(onboarding_completed),
@@ -701,6 +832,7 @@ async def superadmin_update_tenant_route(
         after_data={
             "plan_tier": plan_tier.strip().lower(),
             "subscription_status": subscription_status.strip().lower(),
+            "vip_setup_tier": vip_setup_tier.strip().lower(),
             "vip_setup_status": vip_setup_status.strip().lower(),
             "monthly_quota_override": quota_int,
             "onboarding_completed": bool(onboarding_completed),

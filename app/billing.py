@@ -15,14 +15,20 @@ from app.config import (
     STRIPE_PRICE_GROWTH_ANNUAL,
     STRIPE_PRICE_STARTER,
     STRIPE_PRICE_STARTER_ANNUAL,
-    STRIPE_PRICE_VIP_SETUP_EUR,
-    STRIPE_PRICE_VIP_SETUP_MXN,
-    STRIPE_PRICE_VIP_SETUP_USD,
+    STRIPE_PRICE_VIP_CHICO_MXN,
+    STRIPE_PRICE_VIP_CHICO_USD,
+    STRIPE_PRICE_VIP_ENTERPRISE_MXN,
+    STRIPE_PRICE_VIP_ENTERPRISE_USD,
+    STRIPE_PRICE_VIP_MEDIANO_MXN,
+    STRIPE_PRICE_VIP_MEDIANO_USD,
     STRIPE_SECRET_KEY,
     STRIPE_WEBHOOK_SECRET,
-    VIP_SETUP_PRICE_EUR,
-    VIP_SETUP_PRICE_MXN,
-    VIP_SETUP_PRICE_USD,
+    VIP_SETUP_CHICO_MXN,
+    VIP_SETUP_CHICO_USD,
+    VIP_SETUP_ENTERPRISE_MXN,
+    VIP_SETUP_ENTERPRISE_USD,
+    VIP_SETUP_MEDIANO_MXN,
+    VIP_SETUP_MEDIANO_USD,
 )
 from app.core.audit import log_audit_event
 from app.core.quotas import CURRENCY_CONFIG, normalize_currency
@@ -34,7 +40,6 @@ from app.database import (
 
 stripe.api_key = STRIPE_SECRET_KEY
 
-# Compatibilidad con el resto de la app (límites base)
 PLAN_LIMITS = CURRENCY_CONFIG["MXN"]["plans"]
 
 FALLBACK_PRICES = {
@@ -46,19 +51,75 @@ FALLBACK_PRICES = {
     ("agency", "annual"): STRIPE_PRICE_AGENCY_ANNUAL or STRIPE_PRICE_AGENCY,
 }
 
-VIP_SETUP_PRICE_IDS = {
-    "USD": STRIPE_PRICE_VIP_SETUP_USD,
-    "MXN": STRIPE_PRICE_VIP_SETUP_MXN,
-    "EUR": STRIPE_PRICE_VIP_SETUP_EUR,
+VIP_SETUP_TIERS: dict[str, dict] = {
+    "chico": {
+        "key": "chico",
+        "level": "Nivel 1",
+        "name": "Negocio Chico / Esencial",
+        "badge": "Inicio rápido",
+        "price_usd": VIP_SETUP_CHICO_USD,
+        "price_mxn": VIP_SETUP_CHICO_MXN,
+        "price_usd_label": f"${VIP_SETUP_CHICO_USD:,} USD",
+        "price_mxn_label": f"~${VIP_SETUP_CHICO_MXN:,} MXN",
+        "summary": "Configuración inicial sencilla y lista para empezar a atender y calificar leads en WhatsApp.",
+        "features": [
+            "Conexión oficial de WhatsApp Business Cloud API lista para operar",
+            "Bots básicos de atención y calificación automática de prospectos",
+            "Carga inicial de tu base de conocimiento (servicios, precios y políticas)",
+            "Flujo esencial de atención 24/7 + escalamiento a humano en un toque",
+        ],
+    },
+    "mediano": {
+        "key": "mediano",
+        "level": "Nivel 2",
+        "name": "Negocio Mediano / Crecimiento",
+        "badge": "Más elegido",
+        "price_usd": VIP_SETUP_MEDIANO_USD,
+        "price_mxn": VIP_SETUP_MEDIANO_MXN,
+        "price_usd_label": f"${VIP_SETUP_MEDIANO_USD:,} USD",
+        "price_mxn_label": f"~${VIP_SETUP_MEDIANO_MXN:,} MXN",
+        "summary": "Automatización comercial ampliada con múltiples asistentes, CRM y embudos de venta para equipos activos.",
+        "features": [
+            "Múltiples bots/asistentes especializados (ventas, soporte y seguimiento)",
+            "CRM visual y embudos comerciales automatizados (WhatsApp + Email)",
+            "Reglas avanzadas de escalamiento a asesores y asignación de leads",
+            "Capacitación ejecutiva en vivo para todo tu equipo comercial",
+        ],
+    },
+    "enterprise": {
+        "key": "enterprise",
+        "level": "Nivel 3",
+        "name": "Negocio Grande / Enterprise Todo Incluido",
+        "badge": "Llave en mano total",
+        "price_usd": VIP_SETUP_ENTERPRISE_USD,
+        "price_mxn": VIP_SETUP_ENTERPRISE_MXN,
+        "price_usd_label": f"~${VIP_SETUP_ENTERPRISE_USD:,} USD",
+        "price_mxn_label": f"${VIP_SETUP_ENTERPRISE_MXN:,} MXN",
+        "summary": "Implementación llave en mano total de todo el ecosistema Growth OS con acompañamiento prioritario.",
+        "features": [
+            "Arquitectura multi-agente avanzada y automatización omnicanal completa",
+            "Catálogo, inventario, reservas de stock, órdenes y reportes contables",
+            "Embudos comerciales avanzados a medida + atribución Meta Ads y Google Ads",
+            "Acompañamiento prioritario de especialistas y puesta en marcha garantizada",
+        ],
+    },
 }
 
-VIP_SETUP_AMOUNTS = {
-    "USD": (VIP_SETUP_PRICE_USD, f"${VIP_SETUP_PRICE_USD:,} USD"),
-    "MXN": (VIP_SETUP_PRICE_MXN, f"${VIP_SETUP_PRICE_MXN:,} MXN"),
-    "EUR": (VIP_SETUP_PRICE_EUR, f"{VIP_SETUP_PRICE_EUR:,} €"),
+_VIP_PRICE_IDS = {
+    ("chico", "USD"): STRIPE_PRICE_VIP_CHICO_USD,
+    ("chico", "MXN"): STRIPE_PRICE_VIP_CHICO_MXN,
+    ("mediano", "USD"): STRIPE_PRICE_VIP_MEDIANO_USD,
+    ("mediano", "MXN"): STRIPE_PRICE_VIP_MEDIANO_MXN,
+    ("enterprise", "USD"): STRIPE_PRICE_VIP_ENTERPRISE_USD,
+    ("enterprise", "MXN"): STRIPE_PRICE_VIP_ENTERPRISE_MXN,
 }
 
 router = APIRouter()
+
+
+def normalize_vip_tier(tier: str | None) -> str:
+    clean = (tier or "chico").strip().lower()
+    return clean if clean in VIP_SETUP_TIERS else "chico"
 
 
 def is_stripe_checkout_ready() -> bool:
@@ -66,7 +127,6 @@ def is_stripe_checkout_ready() -> bool:
 
 
 def resolve_stripe_price_id(plan_key: str, billing: str, currency: str) -> str:
-    """Busca primero STRIPE_PRICE_<PLAN>_<ANNUAL?>_<CURR> (ej. STRIPE_PRICE_GROWTH_MXN) y luego el genérico."""
     curr = normalize_currency(currency)
     p = plan_key.strip().upper()
     ann = "_ANNUAL" if billing == "annual" else ""
@@ -76,32 +136,28 @@ def resolve_stripe_price_id(plan_key: str, billing: str, currency: str) -> str:
     return FALLBACK_PRICES.get((plan_key.strip().lower(), billing), "")
 
 
-def resolve_vip_setup_price_id(currency: str) -> str:
-    curr = normalize_currency(currency)
-    return (
-        os.getenv(f"STRIPE_PRICE_VIP_SETUP_{curr}", "").strip()
-        or VIP_SETUP_PRICE_IDS.get(curr, "")
-        or STRIPE_PRICE_VIP_SETUP_USD
-        or STRIPE_PRICE_VIP_SETUP_MXN
-    )
+def resolve_vip_setup_price_id(tier: str = "chico", currency: str = "USD") -> str:
+    clean_tier = normalize_vip_tier(tier)
+    curr = "MXN" if (currency or "").strip().upper() == "MXN" else "USD"
+    env_val = os.getenv(f"STRIPE_PRICE_VIP_{clean_tier.upper()}_{curr}", "").strip()
+    if env_val:
+        return env_val
+    return _VIP_PRICE_IDS.get((clean_tier, curr), "")
 
 
 def build_sales_whatsapp_url(
-    tenant: dict,
-    subject: str = "Configuración Inicial Llave en Mano ($1,000 USD)",
+    tenant: dict | None = None,
+    subject: str = "Algorithm Growth OS",
 ) -> str:
-    company = (tenant.get("company_name") or "Mi empresa").strip()
-    email = (tenant.get("user_email") or "").strip()
-    msg = (
-        f"Hola equipo de Algorithm Soluciones, soy de {company} ({email}). "
-        f"Me interesa activar: {subject}. ¿Podemos coordinar?"
-    )
-    if SALES_WHATSAPP_NUMBER:
-        return f"https://wa.me/{SALES_WHATSAPP_NUMBER}?text={quote(msg)}"
-    return (
-        f"mailto:{quote(SALES_CONTACT_EMAIL)}"
-        f"?subject={quote(f'Solicitud {subject} — {company}')}&body={quote(msg)}"
-    )
+    company = ((tenant or {}).get("company_name") or "").strip()
+    email = ((tenant or {}).get("user_email") or "").strip()
+    if company or email:
+        who = f"soy de {company}" + (f" ({email})" if email else "")
+        msg = f"Hola equipo de Algorithm Soluciones, {who}. Me interesa: {subject}. ¿Podemos agendar?"
+    else:
+        msg = f"Hola equipo de Algorithm Soluciones, me interesa información sobre {subject}."
+    wa_num = SALES_WHATSAPP_NUMBER or "525568910731"
+    return f"https://wa.me/{wa_num}?text={quote(msg)}"
 
 
 def create_checkout_redirect(
@@ -169,14 +225,15 @@ def create_checkout_redirect(
 
 
 def create_vip_setup_checkout_redirect(
-    tenant: dict, currency: str = "USD"
+    tenant: dict, tier: str = "chico", currency: str = "USD"
 ) -> RedirectResponse:
-    clean_curr = normalize_currency(currency)
-    price_id = resolve_vip_setup_price_id(clean_curr)
+    clean_tier = normalize_vip_tier(tier)
+    clean_curr = "MXN" if (currency or "").strip().upper() == "MXN" else "USD"
+    price_id = resolve_vip_setup_price_id(clean_tier, clean_curr)
 
     if not STRIPE_SECRET_KEY or not price_id:
         return RedirectResponse(
-            url=f"/billing?assisted=1&req_plan=vip_setup&req_curr={quote(clean_curr)}",
+            url=f"/billing?assisted=1&req_plan=vip_{quote(clean_tier)}&req_curr={quote(clean_curr)}",
             status_code=303,
         )
 
@@ -187,10 +244,11 @@ def create_vip_setup_checkout_redirect(
         "metadata": {
             "tenant_id": tenant["tenant_id"],
             "checkout_kind": "vip_setup",
+            "vip_setup_tier": clean_tier,
             "billing_currency": clean_curr,
         },
         "allow_promotion_codes": True,
-        "success_url": f"{APP_BASE_URL}/billing?saved=Configuración+Inicial+Llave+en+Mano+pagada.+Un+especialista+te+contactará+en+menos+de+24h",
+        "success_url": f"{APP_BASE_URL}/billing?saved=Configuración+Inicial+{quote(VIP_SETUP_TIERS[clean_tier]['name'])}+pagada.+Un+especialista+te+contactará+en+menos+de+24h",
         "cancel_url": f"{APP_BASE_URL}/billing?saved=Pago+de+configuración+inicial+cancelado",
     }
     if tenant.get("stripe_customer_id"):
@@ -204,7 +262,7 @@ def create_vip_setup_checkout_redirect(
         return RedirectResponse(url=session.url, status_code=303)
     except Exception:
         return RedirectResponse(
-            url=f"/billing?assisted=1&req_plan=vip_setup&req_curr={quote(clean_curr)}",
+            url=f"/billing?assisted=1&req_plan=vip_{quote(clean_tier)}&req_curr={quote(clean_curr)}",
             status_code=303,
         )
 
@@ -331,11 +389,13 @@ async def stripe_webhook(request: Request, stripe_signature: str | None = Header
         tenant_id = obj.get("client_reference_id") or metadata.get("tenant_id")
         checkout_kind = (metadata.get("checkout_kind") or obj.get("mode") or "subscription").lower()
         if tenant_id and checkout_kind in {"vip_setup", "payment"}:
+            vip_tier = normalize_vip_tier(metadata.get("vip_setup_tier") or "chico")
             await update_tenant_vip_setup(
                 tenant_id=tenant_id,
                 vip_setup_status="paid",
+                vip_setup_tier=vip_tier,
                 stripe_customer_id=obj.get("customer") or "",
-                notes=f"Pagado vía Stripe ({metadata.get('billing_currency', 'USD')})",
+                notes=f"Pagado vía Stripe ({VIP_SETUP_TIERS[vip_tier]['name']} · {metadata.get('billing_currency', 'USD')})",
             )
             await log_audit_event(
                 tenant_id,
@@ -345,7 +405,11 @@ async def stripe_webhook(request: Request, stripe_signature: str | None = Header
                 "stripe_webhook",
                 "tenant",
                 tenant_id,
-                after_data={"vip_setup_status": "paid", "currency": metadata.get("billing_currency", "USD")},
+                after_data={
+                    "vip_setup_status": "paid",
+                    "vip_setup_tier": vip_tier,
+                    "currency": metadata.get("billing_currency", "USD"),
+                },
             )
         elif tenant_id:
             plan_tier = metadata.get("plan_tier", "growth")

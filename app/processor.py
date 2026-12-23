@@ -6,6 +6,11 @@ from app.ads_analyst import sync_lead_to_meta_custom_audience
 from app.agent import AgentDependencies, backup_agent, fallback_agent, support_agent
 from app.channels import fetch_meta_lead_details, send_channel_reply
 from app.config import DEFAULT_PHONE_NUMBER_ID, DEFAULT_WHATSAPP_TOKEN
+from app.core.ai_guardrails import (
+    check_ai_circuit_breaker,
+    sanitize_ai_input,
+    sanitize_ai_output,
+)
 from app.core.quotas import evaluate_ai_quota, has_active_subscription, is_superadmin_tenant
 from app.core.realtime import inbox_hub
 from app.database import (
@@ -78,7 +83,7 @@ async def send_outbound_message(
     acct_id = agent_cfg.get("channel_account_id") if agent_cfg else None
     token = agent_cfg.get("access_token") if agent_cfg else ""
 
-    if channel == "whatsapp":
+    if channel == "whatsapp" and tenant_id == "algorithm":
         acct_id = acct_id or DEFAULT_PHONE_NUMBER_ID
         token = token or DEFAULT_WHATSAPP_TOKEN
 
@@ -112,11 +117,15 @@ async def _is_tenant_allowed_to_run_ai(tenant_cfg: dict) -> tuple[bool, str]:
             f"Cuota mensual alcanzada ({quota['used']}/{quota['limit']} respuestas IA en modo pausa). "
             "Cambia de plan o activa excedente automático en /billing.",
         )
+    cb_ok, cb_reason = await check_ai_circuit_breaker(effective_tenant["tenant_id"])
+    if not cb_ok:
+        return False, cb_reason
     return True, ""
 
 
 async def _run_agent_with_fallback(prompt: str, deps: AgentDependencies) -> SupportDecision:
-    """Tries 3 distinct Gemini model pools so a 503 spike on one model never blocks the reply."""
+    """Tries 3 distinct Gemini model pools with hard output token cap and guardrail sanitization."""
+    safe_prompt, _ = sanitize_ai_input(prompt, max_chars=1200)
     candidates = [
         ("PRIMARY", support_agent, 20.0),
         ("BACKUP-1", backup_agent, 25.0),
@@ -124,10 +133,19 @@ async def _run_agent_with_fallback(prompt: str, deps: AgentDependencies) -> Supp
     ]
     for label, agent_instance, wait_secs in candidates:
         try:
-            result = await asyncio.wait_for(agent_instance.run(prompt, deps=deps), timeout=wait_secs)
-            return result.output
+            result = await asyncio.wait_for(
+                agent_instance.run(
+                    safe_prompt,
+                    deps=deps,
+                    model_settings={"max_tokens": 450, "temperature": 0.4},
+                ),
+                timeout=wait_secs,
+            )
+            out = result.output
+            out.reply_text = sanitize_ai_output(out.reply_text, max_chars=1500)
+            return out
         except Exception as err:
-            print(f"[{label} GEMINI ERROR]: {type(err).__name__}: {err}")
+            print(f"[{label} GEMINI ERROR]: {type(err).__name__}")
 
     return SupportDecision(
         reply_text="Un momento por favor, te comunico ahora mismo con un especialista de nuestro equipo.",

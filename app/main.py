@@ -34,6 +34,7 @@ from app.auth_helpers import (
 )
 from app.billing import (
     PLAN_LIMITS,
+    VIP_SETUP_TIERS,
     build_sales_whatsapp_url,
     create_checkout_redirect,
     create_customer_portal_redirect,
@@ -54,6 +55,7 @@ from app.config import (
     GOOGLE_CLIENT_SECRET,
     IS_PRODUCTION,
     SALES_CONTACT_EMAIL,
+    SALES_WHATSAPP_DISPLAY,
     SALES_WHATSAPP_NUMBER,
     VERIFY_TOKEN,
 )
@@ -142,6 +144,7 @@ from app.modules.growth_flows import (
     render_vip_setup_card,
     router as growth_flows_router,
 )
+from app.modules.public_landing import router as public_landing_router
 from app.modules.inventory.router import router as inventory_router
 from app.api.v1.router import router as api_v1_router
 from app.core.realtime import inbox_hub
@@ -1054,6 +1057,7 @@ app = FastAPI(
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+app.include_router(public_landing_router)
 app.include_router(billing_router)
 app.include_router(growth_flows_router)
 app.include_router(inventory_router)
@@ -1189,12 +1193,7 @@ def _set_auth_cookie(response: RedirectResponse, token: str) -> None:
     )
 
 
-# --- Public Landing, Health & Legal ---
-@app.get("/", response_class=HTMLResponse)
-async def home_landing():
-    return render_landing_page()
-
-
+# --- Health & Legal (Public Landing "/" lives in app.modules.public_landing) ---
 @app.get("/healthz")
 async def healthz_check():
     return {"status": "ok"}
@@ -1207,6 +1206,7 @@ async def health_check():
 
 @app.get("/privacidad", response_class=HTMLResponse)
 async def privacy_policy_page():
+    wa_num = SALES_WHATSAPP_NUMBER or "525568910731"
     return f"""
     <!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Política de Privacidad — Algorithm Soluciones</title>{BRAND_HEAD_ASSETS}{THEME_INIT_SCRIPT}{SAAS_CSS}</head>
@@ -1217,7 +1217,7 @@ async def privacy_policy_page():
           <a href="/" style="font-size:12.5px;color:var(--muted);text-decoration:none;">← Volver al inicio</a>
         </div>
         <h1 style="margin:0 0 12px;font-size:26px;">Política de Privacidad — Algorithm Soluciones</h1>
-        <p style="color:var(--muted);">Tratamos los datos de autenticación y las integraciones conectadas por cada empresa exclusivamente para operar el servicio de CRM, inventario, órdenes y automatización comercial. Las credenciales se almacenan cifradas con AES-256. Contacto: privacidad@algorithmsoluciones.com.</p>
+        <p style="color:var(--muted);line-height:1.65;">Tratamos los datos de autenticación y las integraciones conectadas por cada empresa exclusivamente para operar el servicio de CRM, inventario, órdenes y automatización comercial con aislamiento estricto por empresa. Todas las credenciales se almacenan cifradas con AES-256 y respaldo doblemente cifrado. Contacto oficial: <strong>{html.escape(SALES_CONTACT_EMAIL)}</strong> · WhatsApp <a href="https://wa.me/{wa_num}" target="_blank" rel="noopener" style="color:var(--brand);font-weight:700;">{html.escape(SALES_WHATSAPP_DISPLAY)}</a>.</p>
       </div>
     </body></html>
     """
@@ -1225,6 +1225,7 @@ async def privacy_policy_page():
 
 @app.get("/terminos", response_class=HTMLResponse)
 async def terms_of_service_page():
+    wa_num = SALES_WHATSAPP_NUMBER or "525568910731"
     return f"""
     <!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Condiciones del Servicio — Algorithm Soluciones</title>{BRAND_HEAD_ASSETS}{THEME_INIT_SCRIPT}{SAAS_CSS}</head>
@@ -1235,7 +1236,7 @@ async def terms_of_service_page():
           <a href="/" style="font-size:12.5px;color:var(--muted);text-decoration:none;">← Volver al inicio</a>
         </div>
         <h1 style="margin:0 0 12px;font-size:26px;">Condiciones del Servicio — Algorithm Soluciones</h1>
-        <p style="color:var(--muted);">Plataforma destinada a empresas para gestión de prospectos, pedidos, inventario y comunicaciones autorizadas. Cada empresa titular es responsable del cumplimiento normativo aplicable a sus contactos. Contacto: soporte@algorithmsoluciones.com.</p>
+        <p style="color:var(--muted);line-height:1.65;">Algorithm Growth OS es una plataforma SaaS B2B para gestión de prospectos, ventas, inventario y comunicaciones autorizadas por WhatsApp y canales digitales. Cada empresa titular es responsable del cumplimiento normativo aplicable a sus contactos. Contacto oficial: <strong>{html.escape(SALES_CONTACT_EMAIL)}</strong> · WhatsApp <a href="https://wa.me/{wa_num}" target="_blank" rel="noopener" style="color:var(--brand);font-weight:700;">{html.escape(SALES_WHATSAPP_DISPLAY)}</a>.</p>
       </div>
     </body></html>
     """
@@ -2367,21 +2368,20 @@ async def billing_page(
 
     assisted_card = ""
     if assisted == "1" or not stripe_ready:
-        default_req = req_plan if req_plan in {"starter", "growth", "agency", "vip_setup"} else "growth"
         req_labels = {
             "starter": f"Plan Starter ({cat['plans']['starter']['monthly_price']}/mes)",
             "growth": f"Plan Growth ({cat['plans']['growth']['monthly_price']}/mes)",
             "agency": f"Plan Agency / Scale ({cat['plans']['agency']['monthly_price']}/mes)",
-            "vip_setup": "Configuración Inicial Llave en Mano ($1,000 USD / equivalente MXN)",
+            "vip_chico": f"Configuración Inicial Nivel 1 — Chico ({VIP_SETUP_TIERS['chico']['price_usd_label']} / {VIP_SETUP_TIERS['chico']['price_mxn_label']})",
+            "vip_mediano": f"Configuración Inicial Nivel 2 — Mediano ({VIP_SETUP_TIERS['mediano']['price_usd_label']} / {VIP_SETUP_TIERS['mediano']['price_mxn_label']})",
+            "vip_enterprise": f"Configuración Inicial Nivel 3 — Enterprise ({VIP_SETUP_TIERS['enterprise']['price_mxn_label']} / {VIP_SETUP_TIERS['enterprise']['price_usd_label']})",
         }
+        norm_req = "vip_chico" if req_plan == "vip_setup" else req_plan
+        default_req = norm_req if norm_req in req_labels else "growth"
         wa_assisted_url = build_sales_whatsapp_url(
             tenant, req_labels.get(default_req, "Activación de plan")
         )
-        wa_assisted_lbl = (
-            "Activar ahora por WhatsApp"
-            if SALES_WHATSAPP_NUMBER
-            else f"Escribir a {SALES_CONTACT_EMAIL}"
-        )
+        wa_assisted_lbl = f"Activar por WhatsApp ({SALES_WHATSAPP_DISPLAY})"
         assisted_opts = "".join(
             f'<option value="{k}"{" selected" if default_req == k else ""}>{html.escape(v)}</option>'
             for k, v in req_labels.items()
@@ -3262,6 +3262,8 @@ async def human_reply(
     tenant: dict = Depends(require_permission("inbox.operate")),
 ):
     verify_same_origin(request)
+    if not has_active_subscription(tenant):
+        raise SubscriptionRequiredError(tenant, "enviar respuestas en vivo desde el Inbox")
     tenant_id = tenant["tenant_id"]
     clean_reply = reply_text.strip()[:MAX_MESSAGE_CHARS]
     sender_label = f"Asesor: {tenant['user_name']}"
@@ -3292,6 +3294,8 @@ async def resume_ai(
     tenant: dict = Depends(require_permission("inbox.operate")),
 ):
     verify_same_origin(request)
+    if not has_active_subscription(tenant):
+        raise SubscriptionRequiredError(tenant, "reactivar las respuestas automáticas con IA")
     tenant_id = tenant["tenant_id"]
     await set_ai_paused(tenant_id, channel, user_phone, False)
     sys_msg = f"Control devuelto al asistente por {tenant['user_name']}."
@@ -4412,52 +4416,109 @@ async def agents_page(
     </script>
     """
 
+    wa_agents = [a for a in agents if a["channel"] == "whatsapp" and is_channel_configured(a, tenant)]
+    wa_connected = len(wa_agents) > 0
+    wa_status_badge = (
+        '<span class="badge" style="background:var(--brand-soft);color:var(--brand);">Conectado y operando</span>'
+        if wa_connected
+        else '<span class="badge" style="background:var(--warning-soft);color:var(--warning);">Sin conectar</span>'
+    )
+    wa_help_url = build_sales_whatsapp_url(tenant, "Conexión guiada de WhatsApp Business")
+    wa_connect_btn = (
+        f'<button type="button" id="toggleWaConnectBtn" class="btn btn-primary" style="min-height:42px;padding:0 18px;">{UI_ICONS["plus"]}<span>Conectar WhatsApp</span></button>'
+        if is_active_sub
+        else f'<button type="button" class="btn btn-primary" data-paywall-lock="conectar tu WhatsApp oficial" style="min-height:42px;padding:0 18px;">{UI_ICONS["lock"]}<span>Conectar WhatsApp</span></button>'
+    )
+
     body = f"""
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px;">
       <div>
         <h1 style="margin:0;font-size:24px;">Canales y asistentes</h1>
-        <div style="font-size:13px;color:var(--muted);">Conecta WhatsApp, Instagram DM, Facebook Messenger y Chat Web con credenciales cifradas AES-256.</div>
+        <div style="font-size:13px;color:var(--muted);">Conecta tu WhatsApp Business oficial y administra el asistente comercial de tu empresa.</div>
       </div>
       <span class="badge" style="background:var(--brand-soft);color:var(--brand);">{configured_count} activos / {plan_info['max_agents']} permitidos</span>
     </div>
     {_notice_box(saved, "ok")}{_notice_box(error, "err")}
 
-    <div class="card">
-      <h3 style="margin-top:0;font-size:16px;display:flex;align-items:center;gap:8px;">{UI_ICONS["plus"]}<span>Conectar nuevo canal o asistente</span></h3>
-      <form method="post" action="/agents/create" style="display:flex;flex-direction:column;gap:10px;">
+    <div class="card" style="border-color:var(--brand-border);">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px;">
+        <div style="max-width:600px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+            <strong style="font-size:17px;">WhatsApp Business Oficial</strong>
+            {wa_status_badge}
+          </div>
+          <p style="margin:0;font-size:13.5px;color:var(--muted);line-height:1.55;">
+            {'Tu canal oficial de WhatsApp está conectado y atendiendo conversaciones en tiempo real.' if wa_connected else 'Conecta tu número de WhatsApp Business para que tu asistente IA atienda, califique leads y transfiera a tu equipo humano automáticamente.'}
+          </p>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          {wa_connect_btn}
+          <a href="{html.escape(wa_help_url, quote=True)}" target="_blank" rel="noopener" class="btn btn-ghost" style="min-height:42px;">Conectar con especialista ({html.escape(SALES_WHATSAPP_DISPLAY)})</a>
+        </div>
+      </div>
+
+      <div id="waConnectPanel" style="display:none;margin-top:18px;padding-top:16px;border-top:1px solid var(--border);">
+        <form method="post" action="/agents/create" style="display:flex;flex-direction:column;gap:10px;">
+          <input type="hidden" name="channel" value="whatsapp">
+          <div style="display:flex;gap:10px;flex-wrap:wrap;">
+            <div style="flex:1;min-width:220px;">
+              <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">Nombre del asistente de WhatsApp *</label>
+              <input class="input" name="agent_name" placeholder="Ej. Asistente de Ventas WhatsApp" required maxlength="80">
+            </div>
+            <div style="flex:1;min-width:220px;">
+              <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">ID de número de WhatsApp Business *</label>
+              <input class="input" name="channel_account_id" placeholder="Phone Number ID de Meta Business" required maxlength="60">
+            </div>
+          </div>
+          <div>
+            <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">Token permanente de WhatsApp (cifrado AES-256) *</label>
+            <input class="input" type="password" name="access_token" placeholder="Pega aquí tu token permanente de Meta" required>
+          </div>
+          <div>
+            <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">Instrucciones comerciales y tono de atención *</label>
+            <textarea class="textarea" name="system_instructions" rows="3" required maxlength="2000" placeholder="Ej. Saluda con amabilidad, resuelve dudas con nuestra base de conocimiento, califica presupuesto y agenda una llamada."></textarea>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button type="submit" class="btn btn-primary">Guardar y activar WhatsApp</button>
+            <button type="button" id="cancelWaConnectBtn" class="btn btn-ghost">Cancelar</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <details class="card" style="padding:14px 18px;">
+      <summary style="cursor:pointer;font-weight:700;font-size:13.5px;color:var(--muted);">Conectar canal adicional (Instagram, Messenger, Correo o Chat Web)</summary>
+      <form method="post" action="/agents/create" style="display:flex;flex-direction:column;gap:10px;margin-top:14px;">
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
           <input class="input" name="agent_name" placeholder="Nombre del asistente o canal" required maxlength="80" style="flex:1;min-width:220px;">
           <select name="channel" id="createAgentChannel" class="select" style="flex:1;min-width:220px;" required>
-            <option value="whatsapp">WhatsApp Cloud API</option>
-            <option value="instagram">Instagram DM (IG Business ID)</option>
-            <option value="messenger">Facebook Messenger (Page ID)</option>
-            <option value="web_widget">Chat Web Embebido</option>
+            <option value="whatsapp">WhatsApp Business</option>
+            <option value="instagram">Instagram DM</option>
+            <option value="messenger">Facebook Messenger</option>
+            <option value="web_widget">Chat Web</option>
             <option value="email_agent">Agente de Correo</option>
-            <option value="meta_ads_copilot">Analista de Campañas Meta Ads</option>
+            <option value="meta_ads_copilot">Analista Meta Ads</option>
           </select>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
-          <input class="input" id="createAgentAcctId" name="channel_account_id" placeholder="Phone Number ID / Facebook Page ID / IG Business ID" maxlength="60" style="flex:1;min-width:220px;">
-          <input class="input" id="createAgentToken" type="password" name="access_token" placeholder="Token permanente de Meta / Página / IG (cifrado AES-256)" style="flex:1;min-width:220px;">
+          <input class="input" id="createAgentAcctId" name="channel_account_id" placeholder="ID de cuenta o página" maxlength="60" style="flex:1;min-width:220px;">
+          <input class="input" id="createAgentToken" type="password" name="access_token" placeholder="Token de acceso (cifrado AES-256)" style="flex:1;min-width:220px;">
         </div>
         <textarea class="textarea" name="system_instructions" rows="3" required maxlength="2000" placeholder="Instrucciones comerciales, tono y reglas de atención..."></textarea>
-        <button type="submit" class="btn btn-primary" style="align-self:flex-start;" {'data-paywall-lock="conectar canales oficiales en vivo"' if not is_active_sub else ''}>Crear asistente</button>
+        <button type="submit" class="btn btn-primary" style="align-self:flex-start;" {'data-paywall-lock="conectar canales oficiales en vivo"' if not is_active_sub else ''}>Guardar canal</button>
       </form>
-    </div>
+    </details>
 
-    <div class="card">
-      <div style="display:grid;gap:10px;font-size:12.5px;">
-        <div>
-          <strong style="display:block;margin-bottom:4px;">Webhook oficial de Meta (WhatsApp, Instagram DM y Messenger)</strong>
-          <code style="display:block;padding:9px 11px;overflow-x:auto;">{html.escape(meta_webhook_url)}</code>
-        </div>
-        <div>
-          <strong style="display:block;margin-bottom:4px;">Script de Chat Web con captura automática de UTM y gclid</strong>
-          <code style="display:block;padding:9px 11px;overflow-x:auto;">{html.escape(widget_code)}</code>
-        </div>
-      </div>
-    </div>
-    {cards or "<p style='color:var(--muted);'>No tienes canales configurados todavía.</p>"}
+    {cards or "<div class='card' style='text-align:center;padding:30px 20px;color:var(--muted);font-size:13.5px;'>Aún no tienes canales conectados. Haz clic en <strong>Conectar WhatsApp</strong> arriba o solicita nuestra Configuración Inicial Llave en Mano.</div>"}
+    <script>
+      (function() {{
+        var tog = document.getElementById("toggleWaConnectBtn");
+        var pan = document.getElementById("waConnectPanel");
+        var can = document.getElementById("cancelWaConnectBtn");
+        if (tog && pan) tog.addEventListener("click", function() {{ pan.style.display = pan.style.display === "block" ? "none" : "block"; }});
+        if (can && pan) can.addEventListener("click", function() {{ pan.style.display = "none"; }});
+      }})();
+    </script>
     {agents_js}
     """
     return _shell(tenant, "agents", "Canales y Asistentes", body)

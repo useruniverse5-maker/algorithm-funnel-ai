@@ -209,11 +209,11 @@ def test_mandatory_onboarding_paywall_stripe_vip_and_superadmin(monkeypatch):
             r_vip_fb = client.post(
                 "/billing/vip-setup-checkout",
                 headers=ORIGIN_HDR,
-                data={"currency": "USD"},
+                data={"tier": "chico", "currency": "USD"},
                 follow_redirects=False,
             )
             assert r_vip_fb.status_code == 303
-            assert "req_plan=vip_setup" in r_vip_fb.headers["location"]
+            assert "req_plan=vip_chico" in r_vip_fb.headers["location"]
 
             r_bill_page = client.get("/billing?assisted=1&req_plan=vip_setup")
             assert r_bill_page.status_code == 200

@@ -1,6 +1,7 @@
 import asyncio
 import csv
 import io
+import re
 from typing import Any
 import asyncpg
 from fastapi import (
@@ -31,6 +32,7 @@ from app.core.quotas import (
     get_currency_catalog,
     get_plan_spec,
     has_active_subscription,
+    is_channel_configured,
     is_superadmin_tenant,
     normalize_currency,
     normalize_overage_mode,
@@ -372,6 +374,7 @@ async def api_inbox(
             "agent_name": a.get("agent_name"),
             "channel": a.get("channel"),
             "is_active": bool(a.get("is_active")),
+            "is_configured": is_channel_configured(a, tenant),
         }
         for a in agents
     ]
@@ -381,7 +384,7 @@ async def api_inbox(
                 "conversations": len(conversations),
                 "escalated": sum(1 for c in conversations if c.get("ai_paused")),
                 "leads": len(leads),
-                "active_agents": sum(1 for a in safe_agents if a["is_active"]),
+                "active_agents": sum(1 for a in safe_agents if a["is_configured"]),
             },
             "conversations": conversations,
             "leads": leads,
@@ -397,6 +400,11 @@ async def api_inbox_reply(
     tenant: dict[str, Any] = Depends(require_api_permission("inbox.operate")),
 ):
     _verify_api_origin(request)
+    if not has_active_subscription(tenant):
+        raise HTTPException(
+            status_code=402,
+            detail="Activa un plan en Pagos y Suscripción (/billing) para responder mensajes en vivo.",
+        )
     tid = tenant["tenant_id"]
     ch = payload.channel.strip()[:30]
     phone = payload.user_phone.strip()[:60]
@@ -429,6 +437,11 @@ async def api_inbox_resume(
     tenant: dict[str, Any] = Depends(require_api_permission("inbox.operate")),
 ):
     _verify_api_origin(request)
+    if not has_active_subscription(tenant):
+        raise HTTPException(
+            status_code=402,
+            detail="Activa un plan en Pagos y Suscripción (/billing) para reactivar la IA.",
+        )
     tid = tenant["tenant_id"]
     ch = payload.channel.strip()[:30]
     phone = payload.user_phone.strip()[:60]
@@ -662,7 +675,8 @@ async def api_export_leads_csv(
         get_client_ip(request),
         after_data={"rows": len(rows), "status": status, "channel": channel},
     )
-    filename = f"crm_leads_{tid}.csv"
+    safe_tid = re.sub(r"[^a-zA-Z0-9_-]", "", tid)[:40] or "empresa"
+    filename = f"crm_leads_{safe_tid}.csv"
     return Response(
         content=csv_bytes,
         media_type="text/csv; charset=utf-8",
@@ -750,7 +764,11 @@ async def ws_inbox(websocket: WebSocket):
         return
 
     tenant = await _load_session_tenant(websocket.cookies.get(COOKIE_NAME, ""))
-    if not tenant or not has_permission(tenant.get("user_role"), "inbox.operate"):
+    if (
+        not tenant
+        or not tenant.get("onboarding_completed", False)
+        or not has_permission(tenant.get("user_role"), "inbox.operate")
+    ):
         await websocket.close(code=1008)
         return
 

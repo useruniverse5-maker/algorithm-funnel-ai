@@ -105,8 +105,22 @@ async def init_db() -> None:
                         ALTER TABLE tenants ADD COLUMN IF NOT EXISTS team_size TEXT NOT NULL DEFAULT '';
                         ALTER TABLE tenants ADD COLUMN IF NOT EXISTS primary_goal TEXT NOT NULL DEFAULT '';
                         ALTER TABLE tenants ADD COLUMN IF NOT EXISTS vip_setup_status TEXT NOT NULL DEFAULT 'none';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS vip_setup_tier TEXT NOT NULL DEFAULT 'none';
                         ALTER TABLE tenants ADD COLUMN IF NOT EXISTS vip_setup_paid_at TIMESTAMPTZ;
                         ALTER TABLE tenants ADD COLUMN IF NOT EXISTS vip_setup_notes TEXT NOT NULL DEFAULT '';
+
+                        CREATE TABLE IF NOT EXISTS security_audit_reports (
+                            id SERIAL PRIMARY KEY,
+                            triggered_by TEXT NOT NULL DEFAULT 'cron',
+                            overall_status TEXT NOT NULL DEFAULT 'PASS',
+                            critical_count INTEGER NOT NULL DEFAULT 0,
+                            high_count INTEGER NOT NULL DEFAULT 0,
+                            medium_count INTEGER NOT NULL DEFAULT 0,
+                            findings_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+                            metrics_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_sec_audit_created ON security_audit_reports (id DESC);
                         ALTER TABLE tenants ADD COLUMN IF NOT EXISTS default_currency CHAR(3) NOT NULL DEFAULT 'MXN';
                         ALTER TABLE tenants ADD COLUMN IF NOT EXISTS billing_currency CHAR(3) NOT NULL DEFAULT 'MXN';
                         ALTER TABLE tenants ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT 'America/Mexico_City';
@@ -829,13 +843,16 @@ async def update_tenant_vip_setup(
     vip_setup_status: str,
     stripe_customer_id: str = "",
     notes: str = "",
+    vip_setup_tier: str = "",
 ) -> None:
     safe_status = vip_setup_status if vip_setup_status in {"none", "requested", "paid", "completed"} else "none"
+    safe_tier = vip_setup_tier.strip().lower() if vip_setup_tier.strip().lower() in {"none", "chico", "mediano", "enterprise"} else ""
     async with _pool.acquire() as conn:
         await conn.execute(
             """
             UPDATE tenants SET
                 vip_setup_status = $2,
+                vip_setup_tier = COALESCE(NULLIF($5, ''), vip_setup_tier),
                 stripe_customer_id = COALESCE(NULLIF($3, ''), stripe_customer_id),
                 vip_setup_paid_at = CASE WHEN $2 IN ('paid', 'completed') AND vip_setup_paid_at IS NULL THEN NOW() ELSE vip_setup_paid_at END,
                 vip_setup_notes = CASE WHEN $4 <> '' THEN $4 ELSE vip_setup_notes END
@@ -845,6 +862,7 @@ async def update_tenant_vip_setup(
             safe_status,
             stripe_customer_id,
             notes.strip()[:500],
+            safe_tier,
         )
 
 
@@ -892,6 +910,7 @@ async def list_all_tenants_for_superadmin() -> list[dict]:
                 t.billing_currency,
                 t.onboarding_completed,
                 t.vip_setup_status,
+                t.vip_setup_tier,
                 t.vip_setup_notes,
                 t.monthly_quota_override,
                 to_char(t.created_at, 'DD/MM/YYYY') AS created_label,
@@ -924,10 +943,12 @@ async def superadmin_update_tenant(
     vip_setup_notes: str = "",
     monthly_quota_override: int | None = None,
     onboarding_completed: bool | None = None,
+    vip_setup_tier: str = "none",
 ) -> None:
     safe_plan = plan_tier if plan_tier in {"none", "trial", "starter", "growth", "agency"} else "none"
     safe_sub = subscription_status if subscription_status in {"inactive", "active", "trialing", "past_due", "canceled", "unpaid"} else "inactive"
     safe_vip = vip_setup_status if vip_setup_status in {"none", "requested", "paid", "completed"} else "none"
+    safe_vip_tier = vip_setup_tier if vip_setup_tier in {"none", "chico", "mediano", "enterprise"} else "none"
     quota_val = int(monthly_quota_override) if (monthly_quota_override and int(monthly_quota_override) > 0) else None
 
     async with _pool.acquire() as conn:
@@ -937,6 +958,7 @@ async def superadmin_update_tenant(
                 plan_tier = $2,
                 subscription_status = $3,
                 vip_setup_status = $4,
+                vip_setup_tier = $8,
                 vip_setup_paid_at = CASE WHEN $4 IN ('paid', 'completed') AND vip_setup_paid_at IS NULL THEN NOW() ELSE vip_setup_paid_at END,
                 vip_setup_notes = $5,
                 monthly_quota_override = $6,
@@ -950,7 +972,84 @@ async def superadmin_update_tenant(
             vip_setup_notes.strip()[:500],
             quota_val,
             onboarding_completed,
+            safe_vip_tier,
         )
+
+
+async def save_security_audit_report(
+    triggered_by: str,
+    overall_status: str,
+    critical_count: int,
+    high_count: int,
+    medium_count: int,
+    findings: list[dict],
+    metrics: dict,
+) -> int:
+    import json
+
+    async with _pool.acquire() as conn:
+        rid = await conn.fetchval(
+            """
+            INSERT INTO security_audit_reports (
+                triggered_by, overall_status, critical_count, high_count, medium_count,
+                findings_json, metrics_json
+            ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb)
+            RETURNING id;
+            """,
+            triggered_by[:60],
+            overall_status[:20],
+            int(critical_count),
+            int(high_count),
+            int(medium_count),
+            json.dumps(findings, ensure_ascii=False, default=str),
+            json.dumps(metrics, ensure_ascii=False, default=str),
+        )
+        return int(rid)
+
+
+async def list_security_audit_reports(limit: int = 10) -> list[dict]:
+    import json
+
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, triggered_by, overall_status, critical_count, high_count, medium_count,
+                   findings_json, metrics_json,
+                   to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI UTC') AS created_label
+            FROM security_audit_reports
+            ORDER BY id DESC
+            LIMIT $1;
+            """,
+            max(1, min(limit, 50)),
+        )
+        out = []
+        for r in rows:
+            d = dict(r)
+            if isinstance(d.get("findings_json"), str):
+                d["findings_json"] = json.loads(d["findings_json"])
+            if isinstance(d.get("metrics_json"), str):
+                d["metrics_json"] = json.loads(d["metrics_json"])
+            out.append(d)
+        return out
+
+
+async def list_recent_security_alerts(limit: int = 20) -> list[dict]:
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, tenant_id, actor_label, action, entity_type, ip_address,
+                   to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI UTC') AS created_label
+            FROM audit_logs
+            WHERE action IN (
+                'auth.login_failed', 'webhook.invalid_signature', 'webhook.invalid_google_key',
+                'superadmin.tenant_updated', 'billing.subscription_activated', 'billing.vip_setup_paid'
+            )
+            ORDER BY id DESC
+            LIMIT $1;
+            """,
+            max(1, min(limit, 100)),
+        )
+        return [dict(r) for r in rows]
 
 
 async def update_subscription_status_by_sub_id(
@@ -1077,7 +1176,11 @@ async def update_tenant_settings(
             human_agent_phone.strip()[:25],
             meta_ad_account_id.strip()[:40],
             meta_audience_id.strip()[:40],
-            shopify_domain.strip().lower().replace("https://", "").rstrip("/")[:120],
+            (
+                __import__("app.shopify_service", fromlist=["sanitize_shopify_domain"]).sanitize_shopify_domain(shopify_domain)
+                if shopify_domain.strip()
+                else ""
+            ),
             smtp_host.strip()[:120],
             smtp_port,
             smtp_user.strip()[:120],
