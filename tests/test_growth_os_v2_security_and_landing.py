@@ -84,17 +84,27 @@ def test_public_landing_ai_assistant_rate_limit_and_lead_capture(monkeypatch):
 
         client.portal.call(_clear_rl)
         try:
-            # 1) Landing pública HTTP 200 sin login con los 3 niveles VIP y WhatsApp oficial
+            # 1) Landing pública HTTP 200 sin login: estética estudio, 3D, FAQ, 3 niveles VIP y WhatsApp oficial
             r_home = client.get("/")
             assert r_home.status_code == 200
             assert "Algorithm Growth OS" in r_home.text
+            assert "Iniciar sesión" in r_home.text
+            assert "Crear cuenta" in r_home.text
+            assert "lpHeroStage3D" in r_home.text
+            assert "lpStageCard" in r_home.text
+            assert "lp-bento" in r_home.text
+            assert "Plus Jakarta Sans" in r_home.text
+            assert "JetBrains Mono" in r_home.text
+            assert "Preguntas frecuentes" in r_home.text.lower() or "PREGUNTAS FRECUENTES" in r_home.text
             assert "$1,000 USD" in r_home.text
             assert "$2,200 USD" in r_home.text
             assert "$75,000 MXN" in r_home.text
             assert "+52 55 6891 0731" in r_home.text
             assert "https://wa.me/525568910731" in r_home.text
             assert "comercial@algorithmsoluciones.com" in r_home.text
-            assert "Asistente Algorithm IA" in r_home.text
+            assert "Asistente Comercial Algorithm" in r_home.text
+            for banned_emoji in ("🚀", "✨", "🔥"):
+                assert banned_emoji not in r_home.text
 
             # /privacidad y /terminos funcionan con contacto oficial
             assert client.get("/privacidad").status_code == 200
@@ -200,10 +210,17 @@ def test_superadmin_isolation_idor_clean_agents_ui_and_security_audit(monkeypatc
             cookie_a = create_session_token(uid_a, tid_a, normal_email, 1)
             client.cookies.set(COOKIE_NAME, cookie_a)
 
-            # Usuario autenticado en "/" redirige a /inbox
+            # Navegación inteligente: "/" SIEMPRE muestra la Landing (HTTP 200) con botón "Ir a mi Panel"
             r_root_auth = client.get("/", follow_redirects=False)
-            assert r_root_auth.status_code == 303
-            assert r_root_auth.headers["location"] == "/inbox"
+            assert r_root_auth.status_code == 200
+            assert "Ir a mi Panel" in r_root_auth.text
+            assert 'href="/inbox"' in r_root_auth.text
+
+            # Sidebar incluye enlace sutil "Sitio principal" de vuelta a "/"
+            r_ibx_page = client.get("/inbox")
+            assert r_ibx_page.status_code == 200
+            assert "Sitio principal" in r_ibx_page.text
+            assert "Plus Jakarta Sans" in r_ibx_page.text
 
             # Bloqueo 403 absoluto en /superadmin y auditoría de seguridad
             assert client.get("/superadmin").status_code == 403

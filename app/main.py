@@ -4290,17 +4290,14 @@ async def agents_page(
     is_active_sub = has_active_subscription(tenant)
     plan_info = get_effective_plan_spec(tenant)
     configured_count = sum(1 for a in agents if is_channel_configured(a, tenant))
-    base_url = _base_url(request)
-    widget_code = f'<script src="{base_url}/widget.js?tenant={tenant["tenant_id"]}" async></script>'
-    meta_webhook_url = f"{base_url}/webhook"
 
     acct_labels = {
-        "whatsapp": "Phone Number ID (WhatsApp Cloud API)",
-        "instagram": "IG Business Account ID (Instagram DM)",
-        "messenger": "Facebook Page ID (Messenger)",
-        "web_widget": "Identificador de sitio (opcional)",
-        "email_agent": "Cuenta o alias (opcional)",
-        "meta_ads_copilot": "Ad Account ID (opcional)",
+        "whatsapp": "Identificador de línea WhatsApp Business",
+        "instagram": "Identificador de cuenta Instagram",
+        "messenger": "Identificador de página Facebook",
+        "web_widget": "Dominio o nombre de sitio (opcional)",
+        "email_agent": "Correo corporativo (opcional)",
+        "meta_ads_copilot": "Cuenta publicitaria (opcional)",
     }
 
     cards = ""
@@ -4466,13 +4463,13 @@ async def agents_page(
               <input class="input" name="agent_name" placeholder="Ej. Asistente de Ventas WhatsApp" required maxlength="80">
             </div>
             <div style="flex:1;min-width:220px;">
-              <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">ID de número de WhatsApp Business *</label>
-              <input class="input" name="channel_account_id" placeholder="Phone Number ID de Meta Business" required maxlength="60">
+              <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">Identificador de línea WhatsApp Business *</label>
+              <input class="input" name="channel_account_id" placeholder="Identificador numérico de tu línea oficial" required maxlength="60">
             </div>
           </div>
           <div>
-            <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">Token permanente de WhatsApp (cifrado AES-256) *</label>
-            <input class="input" type="password" name="access_token" placeholder="Pega aquí tu token permanente de Meta" required>
+            <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">Clave de acceso oficial de WhatsApp (cifrada AES-256) *</label>
+            <input class="input" type="password" name="access_token" placeholder="Pega aquí tu clave permanente oficial" required>
           </div>
           <div>
             <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">Instrucciones comerciales y tono de atención *</label>

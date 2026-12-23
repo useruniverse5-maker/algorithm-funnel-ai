@@ -7,7 +7,7 @@ BRAND_HEAD_ASSETS = """
 <link rel="icon" href="/static/brand/favicon.ico" type="image/x-icon">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
 """
 
 THEME_INIT_SCRIPT = """
@@ -144,59 +144,60 @@ SAAS_CSS = """
 <style>
   :root {
     color-scheme: light;
-    --bg: #f6f7fb;
+    --bg: #fafafa;
     --sidebar: #ffffff;
     --card: #ffffff;
-    --card-2: #f0f3fa;
-    --card-3: #e7ecf6;
-    --border: #dfe5f0;
-    --border-strong: #c6d0e1;
-    --text: #0b1020;
-    --heading: #070b16;
-    --muted: #5c657b;
-    --muted-2: #7a849a;
+    --card-2: #f4f5f7;
+    --card-3: #eaedf2;
+    --border: #e4e7ec;
+    --border-strong: #d0d5dd;
+    --text: #111827;
+    --heading: #090d16;
+    --muted: #525d70;
+    --muted-2: #768096;
     --brand: #087354;
     --brand-hover: #065c43;
-    --brand-soft: #e6f4ef;
-    --brand-border: #b3dfd0;
+    --brand-soft: #e9f5f0;
+    --brand-border: #b6dfd0;
     --primary: #087354;
-    --primary-2: #2563eb;
+    --primary-2: #0f172a;
     --accent: #087354;
-    --cyan: #2563eb;
-    --info: #2563eb;
+    --cyan: #1d4ed8;
+    --info: #1d4ed8;
     --info-soft: #eff6ff;
     --warning: #b45309;
     --warning-soft: #fef3c7;
     --danger: #dc2626;
     --danger-soft: #fef2f2;
-    --shadow: 0 1px 2px rgba(7, 11, 22, 0.04);
-    --shadow-md: 0 10px 28px rgba(11, 16, 32, 0.08);
+    --shadow: 0 1px 2px rgba(9, 13, 22, 0.035);
+    --shadow-md: 0 12px 32px rgba(9, 13, 22, 0.08);
     --radius-sm: 8px;
     --radius: 12px;
     --radius-lg: 16px;
-    --font-display: "Space Grotesk", system-ui, -apple-system, sans-serif;
-    --font-body: "Manrope", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    --font-body: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
 
   [data-theme="dark"] {
     color-scheme: dark;
-    --bg: #080e12;
-    --sidebar: #0c141c;
-    --card: #101b27;
-    --card-2: #152232;
-    --card-3: #1c2c40;
-    --border: rgba(255, 255, 255, 0.09);
-    --border-strong: rgba(255, 255, 255, 0.16);
-    --text: #f4f7fb;
+    --bg: #090d12;
+    --sidebar: #0c1118;
+    --card: #101620;
+    --card-2: #151d2a;
+    --card-3: #1c2636;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.15);
+    --text: #eef2f6;
     --heading: #ffffff;
-    --muted: #97a8bd;
-    --muted-2: #6f8198;
+    --muted: #93a1b5;
+    --muted-2: #68778c;
     --brand: #27b78d;
     --brand-hover: #1fa07a;
-    --brand-soft: rgba(39, 183, 141, 0.12);
-    --brand-border: rgba(39, 183, 141, 0.30);
+    --brand-soft: rgba(39, 183, 141, 0.11);
+    --brand-border: rgba(39, 183, 141, 0.28);
     --primary: #27b78d;
-    --primary-2: #3b82f6;
+    --primary-2: #e2e8f0;
     --accent: #27b78d;
     --cyan: #60a5fa;
     --info: #60a5fa;
@@ -206,7 +207,7 @@ SAAS_CSS = """
     --danger: #f87171;
     --danger-soft: rgba(239, 68, 68, 0.14);
     --shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
-    --shadow-md: 0 14px 36px rgba(0, 0, 0, 0.44);
+    --shadow-md: 0 16px 40px rgba(0, 0, 0, 0.45);
   }
 
   * { box-sizing: border-box; }
@@ -230,8 +231,10 @@ SAAS_CSS = """
     line-height: 1.2;
   }
   a { color: inherit; }
+  code, .mono {
+    font-family: var(--font-mono);
+  }
   code {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 12px;
     background: var(--card-2);
     border: 1px solid var(--border);
@@ -369,23 +372,26 @@ SAAS_CSS = """
   .role-owner { background: var(--warning-soft); color: var(--warning); border-color: rgba(180, 83, 9, 0.24); }
   .role-admin { background: var(--info-soft); color: var(--info); border-color: rgba(37, 99, 235, 0.24); }
   .role-agent { background: var(--brand-soft); color: var(--brand); border-color: var(--brand-border); }
-  .role-super { background: rgba(124, 58, 237, 0.14); color: #7c3aed; border-color: rgba(124, 58, 237, 0.3); }
+  .role-super { background: #0f172a; color: #34d399; border-color: rgba(52, 211, 153, 0.32); }
+  [data-theme="dark"] .role-super { background: rgba(39, 183, 141, 0.16); color: #5eead4; border-color: rgba(39, 183, 141, 0.35); }
 
   /* Paywall Banner, VIP Setup Card & Upgrade Modal */
   .plan-banner {
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-    background: linear-gradient(135deg, rgba(180, 83, 9, 0.11), rgba(8, 115, 84, 0.08));
-    border: 1px solid rgba(180, 83, 9, 0.28);
+    background: var(--card);
+    border: 1px solid var(--border-strong);
+    border-left: 3px solid var(--warning);
     border-radius: var(--radius);
     padding: 12px 16px;
     margin-bottom: 18px;
+    box-shadow: var(--shadow);
   }
   .plan-banner-copy { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
   .plan-banner-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .vip-card {
-    background: linear-gradient(135deg, #081524 0%, #0d2236 60%, #09352b 100%);
+    background: #0a1119;
     color: #f4f7fb;
-    border: 1px solid rgba(39, 183, 141, 0.38);
+    border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: var(--radius-lg);
     padding: 24px;
     margin-bottom: 18px;
@@ -1311,6 +1317,9 @@ def render_app_shell(
                 <div style="font-size:10.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{html.escape(user_email)}</div>
                 {role_badge}
               </div>
+            </a>
+            <a href="/" class="sb-link" style="font-size:12px;padding:7px 10px;">
+              {UI_ICONS["globe"]}<span>Sitio principal</span>
             </a>
             <button type="button" id="themeToggleBtn" class="btn btn-ghost" style="width:100%;font-size:12px;">{UI_ICONS["moon"]}<span>Modo oscuro</span></button>
             <form method="post" action="/logout" style="margin:0;">

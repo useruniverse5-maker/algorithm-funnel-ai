@@ -3,7 +3,7 @@ import html
 import os
 from urllib.parse import quote
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 from app.billing import VIP_SETUP_TIERS, build_sales_whatsapp_url
 from app.config import (
@@ -16,7 +16,7 @@ from app.core.deps import COOKIE_NAME, _resolve_authenticated_tenant, get_client
 from app.core.quotas import CURRENCY_CONFIG
 from app.core.rate_limit import check_rate_limit
 from app.database import save_lead
-from app.ui import BRAND_HEAD_ASSETS, SAAS_CSS, THEME_INIT_SCRIPT, THEME_TOGGLE_SCRIPT, UI_ICONS, brand_logo_html
+from app.ui import BRAND_HEAD_ASSETS, SAAS_CSS, THEME_INIT_SCRIPT, UI_ICONS, brand_logo_html
 
 router = APIRouter()
 
@@ -30,10 +30,10 @@ class PublicAssistantRequest(BaseModel):
 
 _PUBLIC_ASSISTANT_SYSTEM = f"""
 Eres el Asistente Comercial oficial de Algorithm Soluciones (Algorithm Growth OS) en https://panel.algorithmsoluciones.com.
-Responde en español profesional, cercano, claro y conciso (máximo 5 líneas o bullets cortos).
+Responde en español profesional, sobrio, directo y conciso (máximo 5 líneas o viñetas breves, sin emojis).
 
 INFORMACIÓN OFICIAL DE LA PLATAFORMA:
-- Qué hace Algorithm Growth OS: centraliza WhatsApp Business, Instagram, Messenger, CRM Kanban, embudos comerciales automatizados, ventas/órdenes, inventario con reservas y base de conocimiento IA con control humano en 1 toque.
+- Qué hace Algorithm Growth OS: centraliza WhatsApp Business oficial, Instagram, Messenger, CRM Kanban, embudos comerciales automatizados, ventas/órdenes, inventario con reservas y base de conocimiento IA con traspaso humano en 1 toque.
 - Planes mensuales SaaS (sin permanencia, -16% anual):
   * Starter: $1,290 MXN/mes ($69 USD) — 2 canales en vivo, 1,000 respuestas IA/mes, 3 usuarios, 2 embudos.
   * Growth (Recomendado): $2,990 MXN/mes ($149 USD) — 5 canales en vivo, 3,000 respuestas IA/mes, 10 usuarios, 10 embudos, Shopify + Email HTML + SMS + CSV Contador.
@@ -57,7 +57,7 @@ def _deterministic_sales_reply(clean_msg: str) -> str:
         return (
             "Nuestros planes mensuales son: Starter ($1,290 MXN / $69 USD), Growth ($2,990 MXN / $149 USD — recomendado) "
             "y Agency ($5,990 MXN / $329 USD). Si prefieres que especialistas configuren todo por ti, ofrecemos 3 niveles "
-            "de Configuración Inicial desde $1,000 USD (~$19,500 MXN). ¿De qué tamaño es tu equipo para recomendarte el ideal?"
+            "de Configuración Inicial desde $1,000 USD (~$19,500 MXN). ¿Cuántas personas atienden clientes en tu empresa para recomendarte el ideal?"
         )
     if any(w in low for w in ("chico", "mediano", "enterprise", "especialista", "llave en mano", "configuraci")):
         return (
@@ -67,8 +67,8 @@ def _deterministic_sales_reply(clean_msg: str) -> str:
             f"Puedes escribir directo a nuestro WhatsApp comercial {SALES_WHATSAPP_DISPLAY} o dejarnos tu nombre, empresa y WhatsApp aquí."
         )
     return (
-        "Algorithm Growth OS centraliza tu WhatsApp, CRM, embudos automatizados, ventas e inventario con IA 24/7 y control humano en un toque. "
-        "Cuéntame qué vende tu empresa y cuántas personas atienden clientes para recomendarte el plan y nivel de implementación ideal."
+        "Algorithm Growth OS centraliza tu WhatsApp oficial, CRM, embudos automatizados, ventas e inventario con IA 24/7 y control humano en un toque. "
+        "Cuéntame qué vende tu empresa y cuántos asesores operan hoy para recomendarte el plan y nivel de implementación ideal."
     )
 
 
@@ -90,7 +90,7 @@ async def _call_public_gemini(clean_msg: str) -> str:
                 config=types.GenerateContentConfig(
                     system_instruction=_PUBLIC_ASSISTANT_SYSTEM,
                     max_output_tokens=280,
-                    temperature=0.35,
+                    temperature=0.3,
                 ),
             )
             return (resp.text or "").strip()
@@ -162,16 +162,56 @@ async def public_sales_assistant(request: Request, req: PublicAssistantRequest):
     }
 
 
-def render_public_landing_page() -> str:
+def render_public_landing_page(panel_href: str = "") -> str:
     wa_num = SALES_WHATSAPP_NUMBER or "525568910731"
-    wa_hero_url = f"https://wa.me/{wa_num}?text={quote('Hola equipo de Algorithm Soluciones, quiero conocer Algorithm Growth OS para mi empresa.')}"
+    wa_hero_url = (
+        f"https://wa.me/{wa_num}?text="
+        f"{quote('Hola equipo de Algorithm Soluciones, quiero agendar una asesoría sobre Algorithm Growth OS para mi empresa.')}"
+    )
     chk = UI_ICONS["check"]
     mxn_plans = CURRENCY_CONFIG["MXN"]["plans"]
     usd_plans = CURRENCY_CONFIG["USD"]["plans"]
 
-    # SaaS Monthly Plan Cards with instant MXN / USD data attributes
+    is_signed_in = bool(panel_href)
+    safe_panel_href = html.escape(panel_href or "/inbox", quote=True)
+
+    # Smart Navigation CTA
+    if is_signed_in:
+        nav_auth_html = f"""
+        <a href="{safe_panel_href}" class="btn btn-primary lp-nav-btn">Ir a mi Panel &rarr;</a>
+        """
+        hero_primary_cta = f'<a href="{safe_panel_href}" class="btn btn-primary lp-btn-lg">Ir a mi Panel &rarr;</a>'
+    else:
+        nav_auth_html = """
+        <a href="/login" class="btn btn-ghost lp-nav-btn">Iniciar sesión</a>
+        <a href="/signup" class="btn btn-primary lp-nav-btn">Crear cuenta</a>
+        """
+        hero_primary_cta = '<a href="/signup" class="btn btn-primary lp-btn-lg">Crear cuenta</a>'
+
+    # SaaS Monthly Plans with clean feature lists & MXN / USD data-attributes
+    plan_bullets = {
+        "starter": [
+            "Hasta 2 canales oficiales conectados",
+            "1,000 respuestas IA mensuales",
+            "Hasta 3 usuarios con roles",
+            "CRM Kanban, Inbox y 2 embudos",
+        ],
+        "growth": [
+            "Hasta 5 canales oficiales conectados",
+            "3,000 respuestas IA mensuales",
+            "Hasta 10 usuarios + permisos por rol",
+            "10 embudos, Shopify, Email HTML, SMS y CSV contable",
+        ],
+        "agency": [
+            "Canales oficiales ilimitados",
+            "8,000 respuestas IA mensuales",
+            "Hasta 50 usuarios empresariales",
+            "Embudos ilimitados + Copiloto Meta Ads",
+        ],
+    }
+
     saas_cards = ""
-    for p_key, p_title, featured in (
+    for p_key, p_tag, featured in (
         ("starter", "STARTER", False),
         ("growth", "GROWTH · RECOMENDADO", True),
         ("agency", "AGENCY / SCALE", False),
@@ -179,335 +219,1554 @@ def render_public_landing_page() -> str:
         pm = mxn_plans[p_key]
         pu = usd_plans[p_key]
         feat_cls = " lp-plan-featured" if featured else ""
+        bullets_html = "".join(
+            f'<li><span class="lp-chk">{chk}</span><span>{html.escape(b)}</span></li>'
+            for b in plan_bullets[p_key]
+        )
+        cta_href = safe_panel_href if is_signed_in else f"/signup?plan={p_key}"
+        cta_text = (
+            f"Administrar plan {pm['label']}"
+            if is_signed_in
+            else f"Empezar con {pm['label']}"
+        )
         saas_cards += f"""
-        <div class="lp-plan-card{feat_cls}">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-            <span class="lp-eyebrow-sm">{p_title}</span>
+        <article class="lp-plan-card{feat_cls}">
+          <div class="lp-plan-top">
+            <span class="lp-mono-tag">{p_tag}</span>
           </div>
-          <div class="lp-price tabular" data-price-mxn="{html.escape(pm['monthly_price'])}" data-price-usd="{html.escape(pu['monthly_price'])}">{html.escape(pm['monthly_price'])}</div>
-          <div class="lp-price-sub" data-price-mxn="por mes · Anual {html.escape(pm['annual_price'])}/mes (-16%)" data-price-usd="por mes · Anual {html.escape(pu['annual_price'])}/mes (-16%)">por mes · Anual {html.escape(pm['annual_price'])}/mes (-16%)</div>
+          <div class="lp-price mono tabular" data-price-mxn="{html.escape(pm['monthly_price'])}" data-price-usd="{html.escape(pu['monthly_price'])}">{html.escape(pm['monthly_price'])}</div>
+          <div class="lp-price-sub mono tabular" data-price-mxn="/mes · Anual {html.escape(pm['annual_price'])}/mes (-16%)" data-price-usd="/mes · Anual {html.escape(pu['annual_price'])}/mes (-16%)">/mes · Anual {html.escape(pm['annual_price'])}/mes (-16%)</div>
           <p class="lp-plan-desc">{html.escape(pm['desc'])}</p>
-          <a href="/signup?plan={p_key}" class="btn {'btn-primary' if featured else 'btn-ghost'}" style="width:100%;min-height:42px;margin-top:auto;">Empezar con {html.escape(pm['label'])}</a>
-        </div>
+          <ul class="lp-plan-list">{bullets_html}</ul>
+          <a href="{cta_href}" class="btn {'btn-primary' if featured else 'btn-ghost'} lp-plan-cta">{html.escape(cta_text)}</a>
+        </article>
         """
 
-    # 3-Tier Specialist Setup Cards
+    # 3-Level Specialist Setup Ladder
     vip_cards = ""
     for t_key in ("chico", "mediano", "enterprise"):
         t = VIP_SETUP_TIERS[t_key]
         featured = t_key == "mediano"
         wa_t_url = build_sales_whatsapp_url(
-            None, f"Configuración Inicial {t['level']} — {t['name']} ({t['price_usd_label']} / {t['price_mxn_label']})"
+            None,
+            f"Configuración Inicial {t['level']} — {t['name']} ({t['price_usd_label']} / {t['price_mxn_label']})",
         )
         feats_li = "".join(
-            f'<li><span class="vip-check">{chk}</span><span>{html.escape(f)}</span></li>'
+            f'<li><span class="lp-vip-chk">{chk}</span><span>{html.escape(f)}</span></li>'
             for f in t["features"]
         )
+        online_href = "/billing#vip-setup" if is_signed_in else "/signup?plan=setup"
         vip_cards += f"""
-        <div class="lp-vip-tier{' lp-vip-featured' if featured else ''}">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
-            <span class="badge" style="background:rgba(39,183,141,0.2);color:#5eead4;border-color:rgba(39,183,141,0.36);">{html.escape(t['level'])}</span>
-            <span class="badge" style="background:rgba(255,255,255,0.1);color:#e2e8f0;">{html.escape(t['badge'])}</span>
+        <article class="lp-vip-tier{' lp-vip-featured' if featured else ''}">
+          <div class="lp-vip-head">
+            <span class="lp-vip-level mono">{html.escape(t['level'])}</span>
+            <span class="lp-vip-badge">{html.escape(t['badge'])}</span>
           </div>
-          <h3 style="margin:0 0 6px;font-size:19px;color:#ffffff;">{html.escape(t['name'])}</h3>
-          <div style="margin:10px 0 6px;">
-            <div class="lp-vip-price tabular" data-price-mxn="{html.escape(t['price_mxn_label'])}" data-price-usd="{html.escape(t['price_usd_label'])}">{html.escape(t['price_usd_label'])}</div>
-            <div class="lp-vip-alt tabular" data-price-mxn="Equivalente {html.escape(t['price_usd_label'])} · Pago único" data-price-usd="Equivalente {html.escape(t['price_mxn_label'])} · Pago único">Equivalente {html.escape(t['price_mxn_label'])} · Pago único</div>
+          <h3>{html.escape(t['name'])}</h3>
+          <div class="lp-vip-pricing">
+            <div class="lp-vip-price mono tabular" data-price-mxn="{html.escape(t['price_mxn_label'])}" data-price-usd="{html.escape(t['price_usd_label'])}">{html.escape(t['price_usd_label'])}</div>
+            <div class="lp-vip-alt mono tabular" data-price-mxn="Equivalente {html.escape(t['price_usd_label'])} · Pago único" data-price-usd="Equivalente {html.escape(t['price_mxn_label'])} · Pago único">Equivalente {html.escape(t['price_mxn_label'])} · Pago único</div>
           </div>
-          <p style="margin:0 0 12px;font-size:13px;color:#b8cbe0;line-height:1.5;">{html.escape(t['summary'])}</p>
+          <p class="lp-vip-summary">{html.escape(t['summary'])}</p>
           <ul class="lp-vip-feats">{feats_li}</ul>
-          <div style="display:flex;flex-direction:column;gap:8px;margin-top:auto;">
-            <a href="{html.escape(wa_t_url, quote=True)}" target="_blank" rel="noopener" class="btn btn-primary" style="width:100%;background:#27b78d;border-color:#27b78d;color:#052018;font-weight:800;min-height:42px;">Hablar con especialista por WhatsApp</a>
-            <a href="/signup?plan=setup" class="btn btn-ghost" style="width:100%;background:rgba(255,255,255,0.06);color:#ffffff;border-color:rgba(255,255,255,0.2);min-height:38px;font-size:12.5px;">Crear cuenta y contratar en línea</a>
+          <div class="lp-vip-actions">
+            <a href="{html.escape(wa_t_url, quote=True)}" target="_blank" rel="noopener" class="btn lp-vip-primary">Hablar con especialista por WhatsApp</a>
+            <a href="{online_href}" class="btn lp-vip-secondary">Contratar en línea</a>
           </div>
-        </div>
+        </article>
         """
+
+    faq_items = [
+        (
+            "¿Cuánto tiempo tarda la Configuración Inicial Llave en Mano?",
+            "El Nivel 1 (Chico) se entrega operando en 5 a 7 días hábiles; el Nivel 2 (Mediano) en 2 semanas incluyendo capacitación al equipo; y el Nivel 3 (Enterprise) en 3 a 4 semanas con arquitectura multi-agente, catálogo e integraciones a medida.",
+        ),
+        (
+            "¿Los datos de mis clientes, chats y catálogo son 100% de mi empresa?",
+            "Sí. Cada empresa opera en un espacio aislado (multi-tenant estricto en PostgreSQL) con tokens cifrados en AES-256 y respaldos diarios cifrados de extremo a extremo. Puedes exportar tus clientes y órdenes en CSV en cualquier momento.",
+        ),
+        (
+            "¿Se conecta con WhatsApp Business oficial o usa herramientas no autorizadas?",
+            "Utilizamos exclusivamente WhatsApp Cloud API oficial de Meta con verificación criptográfica de webhooks (HMAC SHA-256). Esto elimina el riesgo de bloqueos por automatizaciones no oficiales y mantiene tu número seguro.",
+        ),
+        (
+            "¿Qué pasa si un cliente necesita hablar con un vendedor humano?",
+            "Desde el Inbox Omnicanal cualquier asesor puede tomar el control humano en un clic. La IA se pausa de inmediato para esa conversación, el vendedor cierra el trato y puede reactivar al asistente cuando lo desee.",
+        ),
+        (
+            "¿Existe plazo forzoso en los planes mensuales o puedo escalar después?",
+            "No hay plazos forzosos en las suscripciones mensuales. Puedes iniciar en Starter o Growth, subir de capacidad conforme crezca tu volumen de conversaciones y contratar cualquier nivel de Configuración Inicial como pago único independiente.",
+        ),
+    ]
+    faq_html = "".join(
+        f"""
+        <details class="lp-faq-item">
+          <summary>
+            <span>{html.escape(q)}</span>
+            <span class="lp-faq-plus" aria-hidden="true">+</span>
+          </summary>
+          <p>{html.escape(a)}</p>
+        </details>
+        """
+        for q, a in faq_items
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="es">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Algorithm Growth OS — Automatiza WhatsApp, CRM y Ventas con IA</title>
-  <meta name="description" content="Convierte mensajes de WhatsApp en ventas cerradas con IA 24/7, CRM visual, embudos automatizados, inventario y control humano en un toque.">
+  <title>Algorithm Growth OS — Infraestructura Comercial de WhatsApp, CRM e IA</title>
+  <meta name="description" content="Sistema operativo comercial B2B: WhatsApp Business oficial con IA, CRM Kanban, embudos automatizados, órdenes e inventario con seguridad multi-tenant.">
   {BRAND_HEAD_ASSETS}
   {THEME_INIT_SCRIPT}
   {SAAS_CSS}
   <style>
+    /* Editorial Architectural Landing System (Linear / Stripe / Attio discipline) */
+    .lp-shell {{
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+    }}
+    .lp-wrap {{
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }}
+
+    /* Top Sticky Navigation */
     .lp-nav {{
-      position: sticky; top: 0; z-index: 50;
-      background: color-mix(in srgb, var(--bg) 88%, transparent);
-      backdrop-filter: blur(12px);
+      position: sticky;
+      top: 0;
+      z-index: 60;
+      background: color-mix(in srgb, var(--bg) 86%, transparent);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
       border-bottom: 1px solid var(--border);
     }}
-    .lp-wrap {{ max-width: 1180px; margin: 0 auto; padding: 0 20px; }}
-    .lp-nav-in {{ height: 68px; display: flex; align-items: center; justify-content: space-between; gap: 14px; }}
-    .lp-nav-links {{ display: flex; align-items: center; gap: 20px; font-size: 13.5px; font-weight: 600; color: var(--muted); }}
-    .lp-nav-links a {{ text-decoration: none; }}
-    .lp-nav-links a:hover {{ color: var(--heading); }}
-    .lp-nav-cta {{ display: flex; align-items: center; gap: 8px; }}
-
-    .lp-hero {{ padding: 64px 0 56px; }}
-    .lp-hero-grid {{ display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 38px; align-items: center; }}
-    .lp-hero h1 {{ font-size: clamp(32px, 4.4vw, 50px); line-height: 1.08; margin: 14px 0 16px; letter-spacing: -0.035em; }}
-    .lp-hero p {{ font-size: 16px; color: var(--muted); line-height: 1.65; margin: 0 0 26px; max-width: 560px; }}
-    .lp-cta-row {{ display: flex; gap: 10px; flex-wrap: wrap; }}
-
-    /* Interactive OS Mockup */
-    .lp-mockup {{
-      background: linear-gradient(155deg, #081524 0%, #0e2136 100%);
-      border: 1px solid rgba(39, 183, 141, 0.3);
-      border-radius: 18px; padding: 18px; color: #f4f7fb;
-      box-shadow: 0 22px 54px rgba(7, 11, 22, 0.24);
+    .lp-nav-in {{
+      height: 66px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
     }}
-    .lp-mock-top {{ display: flex; align-items: center; justify-content: space-between; padding-bottom: 12px; border-bottom: 1px solid rgba(255,255,255,0.08); margin-bottom: 14px; }}
-    .lp-dots {{ display: flex; gap: 6px; }}
-    .lp-dots span {{ width: 9px; height: 9px; border-radius: 50%; background: rgba(255,255,255,0.22); }}
-    .lp-mock-kpis {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }}
-    .lp-mock-kpi {{ background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 9px 10px; }}
-    .lp-mock-chat {{ display: flex; flex-direction: column; gap: 8px; background: rgba(0,0,0,0.22); border-radius: 12px; padding: 12px; }}
-    .lp-msg {{ padding: 9px 12px; border-radius: 10px; font-size: 12.5px; line-height: 1.45; max-width: 86%; }}
-    .lp-msg.in {{ background: rgba(255,255,255,0.09); align-self: flex-start; color: #e5eef9; }}
-    .lp-msg.ai {{ background: rgba(39,183,141,0.22); border: 1px solid rgba(39,183,141,0.4); align-self: flex-end; color: #ecfdf5; }}
+    .lp-brand {{
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+    }}
+    .lp-brand-pill {{
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      padding: 2px 7px;
+      border-radius: 5px;
+      border: 1px solid var(--border-strong);
+      color: var(--muted);
+      background: var(--card);
+    }}
+    .lp-nav-links {{
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--muted);
+    }}
+    .lp-nav-links a {{
+      text-decoration: none;
+      transition: color 0.14s ease;
+    }}
+    .lp-nav-links a:hover {{
+      color: var(--heading);
+    }}
+    .lp-nav-cta {{
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }}
+    .lp-nav-btn {{
+      min-height: 36px;
+      padding: 0 14px;
+      font-size: 13px;
+    }}
+    .lp-icon-btn {{
+      width: 36px;
+      height: 36px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--muted);
+      cursor: pointer;
+      transition: border-color 0.14s ease, color 0.14s ease;
+    }}
+    .lp-icon-btn:hover {{
+      border-color: var(--border-strong);
+      color: var(--heading);
+    }}
 
-    .lp-sec {{ padding: 60px 0; border-top: 1px solid var(--border); }}
-    .lp-sec-head {{ text-align: center; max-width: 720px; margin: 0 auto 36px; }}
-    .lp-sec-head h2 {{ font-size: clamp(25px, 3vw, 35px); margin: 8px 0 10px; }}
-    .lp-sec-head p {{ color: var(--muted); font-size: 15px; margin: 0; }}
+    /* Subtle Engineering Grid Hero Background */
+    .lp-hero {{
+      position: relative;
+      padding: 72px 0 64px;
+      background-image:
+        linear-gradient(to right, color-mix(in srgb, var(--border) 55%, transparent) 1px, transparent 1px),
+        linear-gradient(to bottom, color-mix(in srgb, var(--border) 55%, transparent) 1px, transparent 1px);
+      background-size: 48px 48px;
+    }}
+    .lp-hero::after {{
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background: radial-gradient(ellipse 75% 65% at 50% 40%, transparent 18%, var(--bg) 85%);
+    }}
+    .lp-hero-grid {{
+      position: relative;
+      z-index: 2;
+      display: grid;
+      grid-template-columns: minmax(0, 0.96fr) minmax(0, 1.04fr);
+      gap: 44px;
+      align-items: center;
+    }}
+    .lp-kicker {{
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--card);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }}
+    .lp-kicker-dot {{
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--brand);
+    }}
+    .lp-hero h1 {{
+      font-size: clamp(34px, 4.3vw, 52px);
+      font-weight: 800;
+      line-height: 1.06;
+      letter-spacing: -0.038em;
+      margin: 18px 0 18px;
+      color: var(--heading);
+    }}
+    .lp-hero-lead {{
+      font-size: 16px;
+      line-height: 1.65;
+      color: var(--muted);
+      margin: 0 0 28px;
+      max-width: 520px;
+    }}
+    .lp-cta-row {{
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }}
+    .lp-btn-lg {{
+      min-height: 46px;
+      padding: 0 20px;
+      font-size: 14px;
+      border-radius: 9px;
+    }}
+    .lp-hero-metrics {{
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      margin-top: 32px;
+      padding-top: 22px;
+      border-top: 1px solid var(--border);
+    }}
+    .lp-hm-val {{
+      font-family: var(--font-mono);
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--heading);
+    }}
+    .lp-hm-lbl {{
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }}
 
-    .lp-steps {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }}
-    .lp-step {{ background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 22px; }}
-    .lp-step-num {{ width: 32px; height: 32px; border-radius: 9px; background: var(--brand-soft); color: var(--brand); font-weight: 800; display: grid; place-items: center; margin-bottom: 12px; }}
+    /* Interactive 3D Hardware-Accelerated Stage */
+    .lp-stage-wrap {{
+      perspective: 1200px;
+      position: relative;
+    }}
+    .lp-stage-3d {{
+      position: relative;
+      transform-style: preserve-3d;
+      will-change: transform;
+      transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+      background: #0b1118;
+      border: 1px solid rgba(255, 255, 255, 0.13);
+      border-radius: 16px;
+      padding: 18px;
+      color: #eef2f6;
+      box-shadow:
+        0 28px 68px rgba(7, 11, 22, 0.28),
+        0 2px 6px rgba(7, 11, 22, 0.16);
+    }}
+    .lp-stage-glare {{
+      position: absolute;
+      inset: 0;
+      border-radius: 16px;
+      pointer-events: none;
+      background: radial-gradient(
+        420px circle at var(--mx, 50%) var(--my, 35%),
+        rgba(39, 183, 141, 0.13),
+        transparent 62%
+      );
+      opacity: 0.9;
+    }}
+    .lp-stage-bar {{
+      position: relative;
+      z-index: 2;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 12px;
+      margin-bottom: 14px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }}
+    .lp-win-dots {{
+      display: inline-flex;
+      gap: 6px;
+    }}
+    .lp-win-dots span {{
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.18);
+    }}
+    .lp-stage-url {{
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: #8ea0b5;
+      letter-spacing: 0.02em;
+    }}
+    .lp-live-pill {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: #34d399;
+      background: rgba(39, 183, 141, 0.12);
+      border: 1px solid rgba(39, 183, 141, 0.3);
+      padding: 2px 8px;
+      border-radius: 999px;
+    }}
+    .lp-live-pill i {{
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #34d399;
+      display: inline-block;
+    }}
 
-    .lp-mod-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }}
-    .lp-mod-card {{ background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 8px; }}
-    .lp-mod-ico {{ width: 36px; height: 36px; border-radius: 10px; background: var(--brand-soft); color: var(--brand); display: grid; place-items: center; }}
+    /* 4-Stage Interactive Flow Tabs */
+    .lp-stage-tabs {{
+      position: relative;
+      z-index: 2;
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 6px;
+      margin-bottom: 14px;
+    }}
+    .lp-stage-tab {{
+      appearance: none;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 8px;
+      padding: 7px 8px;
+      text-align: left;
+      color: #8ea0b5;
+      cursor: pointer;
+      transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+    }}
+    .lp-stage-tab:hover {{
+      background: rgba(255, 255, 255, 0.06);
+      color: #e2e8f0;
+    }}
+    .lp-stage-tab.active {{
+      background: rgba(39, 183, 141, 0.14);
+      border-color: rgba(39, 183, 141, 0.45);
+      color: #ffffff;
+    }}
+    .lp-stage-tab-num {{
+      display: block;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: #34d399;
+      margin-bottom: 2px;
+    }}
+    .lp-stage-tab-lbl {{
+      display: block;
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 1.2;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }}
 
-    .lp-curr-switch {{ display: inline-flex; background: var(--card-2); border: 1px solid var(--border); border-radius: 10px; padding: 3px; gap: 4px; }}
-    .lp-curr-btn {{ border: none; background: transparent; color: var(--muted); padding: 7px 14px; border-radius: 8px; font-weight: 700; font-size: 12.5px; cursor: pointer; }}
-    .lp-curr-btn.active {{ background: var(--brand); color: #ffffff; }}
+    /* Z-depth Floating Simulation Deck */
+    .lp-stage-body {{
+      position: relative;
+      z-index: 2;
+      transform: translateZ(24px);
+      transform-style: preserve-3d;
+      background: #0f1722;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 12px;
+      padding: 15px;
+      min-height: 274px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+    }}
+    .lp-sim-pane {{
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      animation: lpFadeSlide 0.28s ease;
+    }}
+    .lp-sim-pane.active {{
+      display: flex;
+    }}
+    @keyframes lpFadeSlide {{
+      from {{ opacity: 0; transform: translateY(6px); }}
+      to {{ opacity: 1; transform: translateY(0); }}
+    }}
+    .lp-sim-meta {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: #8ea0b5;
+    }}
+    .lp-sim-bubble {{
+      padding: 11px 13px;
+      border-radius: 10px;
+      font-size: 12.8px;
+      line-height: 1.5;
+    }}
+    .lp-sim-bubble.in {{
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      color: #e6edf5;
+    }}
+    .lp-sim-bubble.out {{
+      background: rgba(39, 183, 141, 0.14);
+      border: 1px solid rgba(39, 183, 141, 0.34);
+      color: #ecfdf5;
+    }}
+    .lp-sim-float-card {{
+      transform: translateZ(16px);
+      background: #131e2c;
+      border: 1px solid rgba(255, 255, 255, 0.11);
+      border-radius: 10px;
+      padding: 11px 12px;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }}
+    .lp-sf-k {{
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: #8ea0b5;
+      text-transform: uppercase;
+    }}
+    .lp-sf-v {{
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 700;
+      color: #ffffff;
+      margin-top: 2px;
+    }}
+    .lp-mini-kanban {{
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }}
+    .lp-mk-col {{
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      border-radius: 9px;
+      padding: 9px;
+    }}
+    .lp-mk-col.highlight {{
+      border-color: rgba(39, 183, 141, 0.48);
+      background: rgba(39, 183, 141, 0.08);
+    }}
+    .lp-mk-head {{
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: #8ea0b5;
+      margin-bottom: 7px;
+      display: flex;
+      justify-content: space-between;
+    }}
+    .lp-mk-deal {{
+      background: #162232;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 7px;
+      padding: 8px;
+      font-size: 11.5px;
+    }}
+    .lp-stage-foot {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 10px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 11.5px;
+      color: #93a7be;
+    }}
 
-    .lp-plans-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 36px; }}
-    .lp-plan-card {{ background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 22px; display: flex; flex-direction: column; gap: 8px; }}
-    .lp-plan-featured {{ border: 2px solid var(--brand); box-shadow: var(--shadow-md); }}
-    .lp-eyebrow-sm {{ font-size: 11px; font-weight: 800; letter-spacing: 0.08em; color: var(--brand); }}
-    .lp-price {{ font-family: var(--font-display); font-size: 30px; font-weight: 800; color: var(--heading); }}
-    .lp-price-sub {{ font-size: 12px; color: var(--muted); margin-bottom: 6px; }}
-    .lp-plan-desc {{ font-size: 13px; color: var(--muted); line-height: 1.55; margin: 0 0 14px; flex: 1; }}
+    /* Architecture Capabilities Strip */
+    .lp-arch-strip {{
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      background: var(--card);
+    }}
+    .lp-arch-grid {{
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+    }}
+    .lp-arch-item {{
+      padding: 18px 16px;
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }}
+    .lp-arch-item:last-child {{
+      border-right: none;
+    }}
+    .lp-arch-title {{
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--heading);
+    }}
+    .lp-arch-sub {{
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+    }}
 
-    .lp-vip-wrap {{ background: linear-gradient(145deg, #071320 0%, #0d2236 60%, #09352b 100%); border: 1px solid rgba(39,183,141,0.34); border-radius: 20px; padding: 28px; color: #f4f7fb; }}
-    .lp-vip-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 22px; }}
-    .lp-vip-tier {{ background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.12); border-radius: 16px; padding: 20px; display: flex; flex-direction: column; }}
-    .lp-vip-featured {{ border: 2px solid #27b78d; background: rgba(39,183,141,0.09); }}
-    .lp-vip-price {{ font-family: var(--font-display); font-size: 27px; font-weight: 800; color: #ffffff; }}
-    .lp-vip-alt {{ font-size: 12px; color: #5eead4; font-weight: 700; margin-top: 2px; }}
-    .lp-vip-feats {{ list-style: none; padding: 0; margin: 0 0 18px; display: flex; flex-direction: column; gap: 8px; flex: 1; }}
-    .lp-vip-feats li {{ display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; color: #dbe6f3; line-height: 1.45; }}
+    /* Editorial Sections */
+    .lp-sec {{
+      padding: 76px 0;
+      border-bottom: 1px solid var(--border);
+    }}
+    .lp-sec-head {{
+      max-width: 680px;
+      margin-bottom: 40px;
+    }}
+    .lp-sec-head.center {{
+      margin: 0 auto 40px;
+      text-align: center;
+    }}
+    .lp-eyebrow {{
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      color: var(--brand);
+    }}
+    .lp-sec-head h2 {{
+      font-size: clamp(26px, 3.2vw, 38px);
+      font-weight: 800;
+      letter-spacing: -0.032em;
+      margin: 10px 0 12px;
+      color: var(--heading);
+    }}
+    .lp-sec-head p {{
+      margin: 0;
+      font-size: 15.5px;
+      color: var(--muted);
+      line-height: 1.6;
+    }}
 
-    .lp-footer {{ border-top: 1px solid var(--border); padding: 36px 0; color: var(--muted); font-size: 13px; }}
-    .lp-foot-grid {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px; }}
+    /* Asymmetric Editorial Bento Grid */
+    .lp-bento {{
+      display: grid;
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      gap: 16px;
+    }}
+    .lp-bento-card {{
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      box-shadow: var(--shadow);
+    }}
+    .lp-span-7 {{ grid-column: span 7; }}
+    .lp-span-5 {{ grid-column: span 5; }}
+    .lp-bento-num {{
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--brand);
+      letter-spacing: 0.05em;
+    }}
+    .lp-bento-card h3 {{
+      margin: 4px 0 6px;
+      font-size: 20px;
+      font-weight: 700;
+    }}
+    .lp-bento-card p {{
+      margin: 0;
+      font-size: 13.8px;
+      color: var(--muted);
+      line-height: 1.58;
+    }}
+    .lp-bento-visual {{
+      margin-top: auto;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }}
+    .lp-flow-nodes {{
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }}
+    .lp-flow-node {{
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+    }}
+    .lp-ledger-row {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--border);
+      font-size: 12.5px;
+    }}
+    .lp-ledger-row:last-child {{ border-bottom: none; padding-bottom: 0; }}
+    .lp-ledger-row:first-child {{ padding-top: 0; }}
 
-    /* Floating Public AI Assistant Widget */
+    /* Pricing & Currency Switch */
+    .lp-curr-switch {{
+      display: inline-flex;
+      background: var(--card);
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
+      padding: 3px;
+      gap: 3px;
+      margin-top: 20px;
+    }}
+    .lp-curr-btn {{
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 7px 16px;
+      border-radius: 7px;
+      font-family: var(--font-mono);
+      font-weight: 600;
+      font-size: 12px;
+      cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease;
+    }}
+    .lp-curr-btn.active {{
+      background: var(--heading);
+      color: var(--bg);
+    }}
+    .lp-plans-grid {{
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+      margin-bottom: 40px;
+    }}
+    .lp-plan-card {{
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      box-shadow: var(--shadow);
+    }}
+    .lp-plan-featured {{
+      border: 1.5px solid var(--brand);
+      box-shadow: var(--shadow-md);
+    }}
+    .lp-mono-tag {{
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      color: var(--brand);
+    }}
+    .lp-price {{
+      font-size: 32px;
+      font-weight: 800;
+      color: var(--heading);
+      margin-top: 10px;
+      letter-spacing: -0.03em;
+    }}
+    .lp-price-sub {{
+      font-size: 11.5px;
+      color: var(--muted);
+      margin: 2px 0 14px;
+    }}
+    .lp-plan-desc {{
+      font-size: 13.5px;
+      color: var(--muted);
+      line-height: 1.55;
+      margin: 0 0 16px;
+    }}
+    .lp-plan-list {{
+      list-style: none;
+      padding: 0;
+      margin: 0 0 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex: 1;
+    }}
+    .lp-plan-list li {{
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--text);
+    }}
+    .lp-chk {{
+      color: var(--brand);
+      flex-shrink: 0;
+      margin-top: 2px;
+    }}
+    .lp-plan-cta {{
+      width: 100%;
+      min-height: 42px;
+    }}
+
+    /* Architectural Dark Block: 3-Level Specialist Setup */
+    .lp-vip-wrap {{
+      background: #0a1119;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 18px;
+      padding: 32px;
+      color: #eef2f6;
+    }}
+    .lp-vip-top {{
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      flex-wrap: wrap;
+      gap: 16px;
+      padding-bottom: 24px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+    }}
+    .lp-vip-top h2 {{
+      margin: 10px 0 6px;
+      color: #ffffff;
+      font-size: clamp(24px, 2.8vw, 31px);
+    }}
+    .lp-vip-top p {{
+      margin: 0;
+      color: #93a7be;
+      font-size: 14.5px;
+      max-width: 660px;
+    }}
+    .lp-vip-grid {{
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+      margin-top: 24px;
+    }}
+    .lp-vip-tier {{
+      background: #101924;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 14px;
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+    }}
+    .lp-vip-featured {{
+      border-color: #27b78d;
+      background: #111e2b;
+    }}
+    .lp-vip-head {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 12px;
+    }}
+    .lp-vip-level {{
+      font-size: 11px;
+      font-weight: 700;
+      color: #34d399;
+      background: rgba(39, 183, 141, 0.13);
+      border: 1px solid rgba(39, 183, 141, 0.3);
+      padding: 2px 8px;
+      border-radius: 6px;
+    }}
+    .lp-vip-badge {{
+      font-size: 11px;
+      font-weight: 600;
+      color: #cbd5e1;
+      background: rgba(255, 255, 255, 0.06);
+      padding: 2px 8px;
+      border-radius: 6px;
+    }}
+    .lp-vip-tier h3 {{
+      margin: 0 0 8px;
+      font-size: 18px;
+      color: #ffffff;
+    }}
+    .lp-vip-pricing {{
+      margin: 8px 0 12px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }}
+    .lp-vip-price {{
+      font-size: 26px;
+      font-weight: 800;
+      color: #ffffff;
+    }}
+    .lp-vip-alt {{
+      font-size: 11.5px;
+      color: #5eead4;
+      margin-top: 3px;
+    }}
+    .lp-vip-summary {{
+      margin: 0 0 14px;
+      font-size: 13px;
+      color: #9bb0c7;
+      line-height: 1.5;
+    }}
+    .lp-vip-feats {{
+      list-style: none;
+      padding: 0;
+      margin: 0 0 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex: 1;
+    }}
+    .lp-vip-feats li {{
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      font-size: 12.8px;
+      color: #dbe6f3;
+      line-height: 1.45;
+    }}
+    .lp-vip-chk {{
+      color: #27b78d;
+      flex-shrink: 0;
+      margin-top: 2px;
+    }}
+    .lp-vip-actions {{
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: auto;
+    }}
+    .lp-vip-primary {{
+      width: 100%;
+      min-height: 42px;
+      background: #27b78d;
+      border-color: #27b78d;
+      color: #052018;
+      font-weight: 700;
+    }}
+    .lp-vip-primary:hover {{
+      background: #1fa07a;
+      border-color: #1fa07a;
+    }}
+    .lp-vip-secondary {{
+      width: 100%;
+      min-height: 38px;
+      background: rgba(255, 255, 255, 0.05);
+      border-color: rgba(255, 255, 255, 0.16);
+      color: #e2e8f0;
+      font-size: 12.5px;
+    }}
+    .lp-vip-secondary:hover {{
+      background: rgba(255, 255, 255, 0.1);
+    }}
+
+    /* FAQ Accordion */
+    .lp-faq-list {{
+      max-width: 820px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }}
+    .lp-faq-item {{
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 0 20px;
+      transition: border-color 0.14s ease;
+    }}
+    .lp-faq-item[open] {{
+      border-color: var(--border-strong);
+    }}
+    .lp-faq-item summary {{
+      list-style: none;
+      cursor: pointer;
+      padding: 18px 0;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      font-weight: 600;
+      font-size: 15px;
+      color: var(--heading);
+    }}
+    .lp-faq-item summary::-webkit-details-marker {{ display: none; }}
+    .lp-faq-plus {{
+      font-family: var(--font-mono);
+      font-size: 18px;
+      color: var(--muted);
+      transition: transform 0.18s ease;
+      flex-shrink: 0;
+    }}
+    .lp-faq-item[open] .lp-faq-plus {{
+      transform: rotate(45deg);
+      color: var(--brand);
+    }}
+    .lp-faq-item p {{
+      margin: 0 0 18px;
+      font-size: 14px;
+      line-height: 1.62;
+      color: var(--muted);
+    }}
+
+    /* Sober Footer */
+    .lp-footer {{
+      padding: 40px 0;
+      background: var(--card);
+      color: var(--muted);
+      font-size: 13px;
+    }}
+    .lp-foot-grid {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 18px;
+    }}
+    .lp-foot-links {{
+      display: flex;
+      gap: 20px;
+      flex-wrap: wrap;
+      align-items: center;
+    }}
+    .lp-foot-links a {{
+      text-decoration: none;
+      transition: color 0.14s ease;
+    }}
+    .lp-foot-links a:hover {{
+      color: var(--heading);
+    }}
+
+    /* Discreet Floating Commercial AI Assistant */
     .lp-ai-fab {{
-      position: fixed; right: 20px; bottom: 20px; z-index: 900;
-      display: inline-flex; align-items: center; gap: 8px;
-      background: #087354; color: #ffffff; border: 1px solid #065c43;
-      border-radius: 999px; padding: 12px 18px; font-weight: 700; font-size: 13.5px;
-      cursor: pointer; box-shadow: 0 12px 30px rgba(7, 11, 22, 0.25);
+      position: fixed;
+      right: 22px;
+      bottom: 22px;
+      z-index: 900;
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      background: #0a1119;
+      color: #ffffff;
+      border: 1px solid rgba(39, 183, 141, 0.42);
+      border-radius: 999px;
+      padding: 11px 16px;
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+      box-shadow: 0 12px 30px rgba(7, 11, 22, 0.28);
+      transition: transform 0.15s ease, border-color 0.15s ease;
+    }}
+    .lp-ai-fab:hover {{
+      transform: translateY(-1px);
+      border-color: #27b78d;
+    }}
+    .lp-ai-fab-dot {{
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #27b78d;
     }}
     .lp-ai-panel {{
-      position: fixed; right: 20px; bottom: 78px; z-index: 900;
-      width: 370px; max-width: calc(100vw - 28px); height: 500px; max-height: calc(100dvh - 110px);
-      background: var(--card); border: 1px solid var(--border-strong); border-radius: 16px;
-      box-shadow: var(--shadow-md); display: none; flex-direction: column; overflow: hidden;
+      position: fixed;
+      right: 22px;
+      bottom: 78px;
+      z-index: 900;
+      width: 376px;
+      max-width: calc(100vw - 28px);
+      height: 510px;
+      max-height: calc(100dvh - 110px);
+      background: var(--card);
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      box-shadow: var(--shadow-md);
+      display: none;
+      flex-direction: column;
+      overflow: hidden;
     }}
     .lp-ai-panel.open {{ display: flex; }}
-    .lp-ai-head {{ background: #081524; color: #ffffff; padding: 13px 15px; display: flex; justify-content: space-between; align-items: center; }}
-    .lp-ai-msgs {{ flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; background: var(--bg); font-size: 13px; }}
-    .lp-ai-bubble {{ padding: 9px 12px; border-radius: 12px; max-width: 88%; line-height: 1.48; white-space: pre-wrap; }}
-    .lp-ai-bubble.bot {{ background: var(--card); border: 1px solid var(--border); align-self: flex-start; color: var(--text); }}
-    .lp-ai-bubble.usr {{ background: var(--brand); color: #ffffff; align-self: flex-end; }}
-    .lp-ai-lead-row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--border); background: var(--card-2); }}
-    .lp-ai-form {{ display: flex; gap: 6px; padding: 9px 10px; border-top: 1px solid var(--border); background: var(--card); }}
+    .lp-ai-head {{
+      background: #0a1119;
+      color: #ffffff;
+      padding: 14px 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }}
+    .lp-ai-msgs {{
+      flex: 1;
+      overflow-y: auto;
+      padding: 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      background: var(--bg);
+      font-size: 13px;
+    }}
+    .lp-ai-bubble {{
+      padding: 10px 12px;
+      border-radius: 11px;
+      max-width: 88%;
+      line-height: 1.5;
+      white-space: pre-wrap;
+    }}
+    .lp-ai-bubble.bot {{
+      background: var(--card);
+      border: 1px solid var(--border);
+      align-self: flex-start;
+      color: var(--text);
+    }}
+    .lp-ai-bubble.usr {{
+      background: var(--brand);
+      color: #ffffff;
+      align-self: flex-end;
+    }}
+    .lp-ai-lead-row {{
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      padding: 8px 10px;
+      border-top: 1px solid var(--border);
+      background: var(--card-2);
+    }}
+    .lp-ai-form {{
+      display: flex;
+      gap: 6px;
+      padding: 9px 10px;
+      border-top: 1px solid var(--border);
+      background: var(--card);
+    }}
 
-    @media (max-width: 960px) {{
-      .lp-hero-grid, .lp-steps, .lp-mod-grid, .lp-plans-grid, .lp-vip-grid {{ grid-template-columns: 1fr; }}
-      .lp-nav-links {{ display: none; }}
-      .lp-hero {{ padding: 36px 0 40px; }}
+    /* Full Responsive Mobile & Reduced-Motion Discipline */
+    @media (max-width: 980px) {{
+      .lp-hero-grid,
+      .lp-plans-grid,
+      .lp-vip-grid {{
+        grid-template-columns: 1fr;
+      }}
+      .lp-bento {{
+        grid-template-columns: 1fr;
+      }}
+      .lp-span-7,
+      .lp-span-5 {{
+        grid-column: span 1;
+      }}
+      .lp-arch-grid {{
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }}
+      .lp-arch-item {{
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+      }}
+      .lp-nav-links,
+      .lp-brand-pill {{
+        display: none;
+      }}
+      .lp-hero {{
+        padding: 40px 0 44px;
+      }}
+      .lp-stage-3d {{
+        transform: none !important;
+      }}
+      .lp-stage-body,
+      .lp-sim-float-card {{
+        transform: none !important;
+      }}
+      .lp-stage-tabs {{
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }}
+      .lp-mini-kanban,
+      .lp-flow-nodes {{
+        grid-template-columns: 1fr;
+      }}
+      .lp-vip-wrap {{
+        padding: 22px 18px;
+      }}
+    }}
+    @media (max-width: 560px) {{
+      .lp-wrap {{ padding: 0 16px; }}
+      .lp-hero-metrics {{ grid-template-columns: 1fr; gap: 10px; }}
+      .lp-sim-float-card {{ grid-template-columns: 1fr; }}
+      .lp-arch-grid {{ grid-template-columns: 1fr; }}
+      .lp-ai-fab {{ right: 14px; bottom: 14px; padding: 10px 14px; font-size: 12.5px; }}
+    }}
+    @media (prefers-reduced-motion: reduce) {{
+      .lp-stage-3d,
+      .lp-stage-body,
+      .lp-sim-float-card {{
+        transform: none !important;
+        transition: none !important;
+      }}
     }}
   </style>
 </head>
-<body>
+<body class="lp-shell">
   <header class="lp-nav">
     <div class="lp-wrap lp-nav-in">
-      <a href="/" style="text-decoration:none;display:inline-flex;align-items:center;gap:8px;">{brand_logo_html(30)}</a>
-      <nav class="lp-nav-links">
+      <a href="/" class="lp-brand">
+        {brand_logo_html(28)}
+        <span class="lp-brand-pill">GROWTH OS</span>
+      </a>
+      <nav class="lp-nav-links" aria-label="Secciones principales">
+        <a href="#arquitectura">Arquitectura</a>
         <a href="#como-funciona">Cómo funciona</a>
-        <a href="#modulos">Módulos</a>
         <a href="#precios">Planes</a>
-        <a href="#especialistas">Llave en Mano</a>
+        <a href="#especialistas">Especialistas</a>
+        <a href="#preguntas">Preguntas</a>
       </nav>
       <div class="lp-nav-cta">
-        <a href="/login" class="btn btn-ghost" style="min-height:38px;padding:0 14px;font-size:13px;">Iniciar sesión</a>
-        <a href="/signup" class="btn btn-primary" style="min-height:38px;padding:0 16px;font-size:13px;">Crear cuenta</a>
+        <button type="button" id="lpThemeBtn" class="lp-icon-btn" aria-label="Cambiar tema">{UI_ICONS["moon"]}</button>
+        {nav_auth_html}
       </div>
     </div>
   </header>
 
   <main>
+    <!-- Hero + Interactive 3D Product Simulation -->
     <section class="lp-hero">
       <div class="lp-wrap lp-hero-grid">
         <div>
-          <span class="badge" style="background:var(--brand-soft);color:var(--brand);border-color:var(--brand-border);">Algorithm Growth OS · Plataforma Comercial con IA</span>
-          <h1>Convierte mensajes de WhatsApp en ventas cerradas, 24/7.</h1>
-          <p>
-            Centraliza WhatsApp, CRM visual, embudos comerciales automatizados, ventas, órdenes e inventario en un solo sistema operativo.
-            Tu asistente IA responde y califica en segundos; tu equipo toma el control humano en un toque.
+          <span class="lp-kicker"><span class="lp-kicker-dot"></span>ALGORITHM GROWTH OS · PRODUCCIÓN B2B</span>
+          <h1>Sistema operativo para vender por WhatsApp con IA y control total.</h1>
+          <p class="lp-hero-lead">
+            Centraliza WhatsApp oficial, CRM visual, embudos comerciales, órdenes e inventario en una sola consola. Tu asistente responde y califica en segundos; tu equipo toma el control humano en un clic.
           </p>
           <div class="lp-cta-row">
-            <a href="/signup" class="btn btn-primary" style="min-height:46px;padding:0 22px;font-size:14.5px;">Crear cuenta ahora</a>
-            <a href="/login" class="btn btn-ghost" style="min-height:46px;padding:0 18px;font-size:14px;">Iniciar sesión</a>
-            <a href="{html.escape(wa_hero_url, quote=True)}" target="_blank" rel="noopener" class="btn btn-ghost" style="min-height:46px;padding:0 18px;font-size:14px;border-color:var(--brand-border);color:var(--brand);">Hablar con un especialista</a>
+            {hero_primary_cta}
+            <a href="{html.escape(wa_hero_url, quote=True)}" target="_blank" rel="noopener" class="btn btn-ghost lp-btn-lg">Hablar con un especialista</a>
           </div>
-          <div style="margin-top:16px;font-size:12.5px;color:var(--muted);">
-            WhatsApp oficial: <strong>{html.escape(SALES_WHATSAPP_DISPLAY)}</strong> · {html.escape(SALES_CONTACT_EMAIL)}
+          <div class="lp-hero-metrics">
+            <div>
+              <div class="lp-hm-val tabular">&lt; 3.5 seg</div>
+              <div class="lp-hm-lbl">Respuesta inicial IA 24/7</div>
+            </div>
+            <div>
+              <div class="lp-hm-val tabular">AES-256</div>
+              <div class="lp-hm-lbl">Aislamiento por empresa</div>
+            </div>
+            <div>
+              <div class="lp-hm-val tabular">1 toque</div>
+              <div class="lp-hm-lbl">Traspaso a asesor humano</div>
+            </div>
           </div>
         </div>
 
-        <div class="lp-mockup" aria-label="Vista previa de Algorithm Growth OS">
-          <div class="lp-mock-top">
-            <div class="lp-dots"><span></span><span></span><span></span></div>
-            <span style="font-size:11.5px;color:#5eead4;font-weight:700;">panel.algorithmsoluciones.com · En vivo</span>
-          </div>
-          <div class="lp-mock-kpis">
-            <div class="lp-mock-kpi">
-              <div style="font-size:10px;color:#94b0cb;text-transform:uppercase;">Respuesta IA</div>
-              <div style="font-size:18px;font-weight:800;color:#5eead4;" class="tabular">3.2 seg</div>
+        <div class="lp-stage-wrap" id="lpHeroStage3D" aria-label="Simulación interactiva de Algorithm Growth OS">
+          <div class="lp-stage-3d" id="lpStageCard">
+            <div class="lp-stage-glare" aria-hidden="true"></div>
+            <div class="lp-stage-bar">
+              <div class="lp-win-dots"><span></span><span></span><span></span></div>
+              <span class="lp-stage-url">panel.algorithmsoluciones.com</span>
+              <span class="lp-live-pill"><i></i>LIVE FLOW</span>
             </div>
-            <div class="lp-mock-kpi">
-              <div style="font-size:10px;color:#94b0cb;text-transform:uppercase;">Leads CRM</div>
-              <div style="font-size:18px;font-weight:800;color:#ffffff;" class="tabular">+340%</div>
+
+            <div class="lp-stage-tabs" role="tablist" aria-label="Etapas del flujo comercial">
+              <button type="button" class="lp-stage-tab active" data-stage="0" role="tab" aria-selected="true">
+                <span class="lp-stage-tab-num">01</span>
+                <span class="lp-stage-tab-lbl">WhatsApp</span>
+              </button>
+              <button type="button" class="lp-stage-tab" data-stage="1" role="tab" aria-selected="false">
+                <span class="lp-stage-tab-num">02</span>
+                <span class="lp-stage-tab-lbl">IA + Filtro</span>
+              </button>
+              <button type="button" class="lp-stage-tab" data-stage="2" role="tab" aria-selected="false">
+                <span class="lp-stage-tab-num">03</span>
+                <span class="lp-stage-tab-lbl">Pipeline CRM</span>
+              </button>
+              <button type="button" class="lp-stage-tab" data-stage="3" role="tab" aria-selected="false">
+                <span class="lp-stage-tab-num">04</span>
+                <span class="lp-stage-tab-lbl">Venta cerrada</span>
+              </button>
             </div>
-            <div class="lp-mock-kpi">
-              <div style="font-size:10px;color:#94b0cb;text-transform:uppercase;">Control humano</div>
-              <div style="font-size:18px;font-weight:800;color:#93c5fd;">1 toque</div>
-            </div>
-          </div>
-          <div class="lp-mock-chat">
-            <div class="lp-msg in"><strong>Cliente (WhatsApp):</strong> Hola, vi su anuncio. Quiero cotizar para 8 vendedores y conectar nuestro catálogo.</div>
-            <div class="lp-msg ai"><strong>Asistente Algorithm IA:</strong> ¡Hola! Con gusto te ayudo. Ya registré tu solicitud en el CRM y preparé una propuesta para 8 asesores. ¿Prefieres llamada hoy a las 4:30 PM o 6:30 PM?</div>
-            <div style="display:flex;justify-content:space-between;align-items:center;padding-top:6px;border-top:1px solid rgba(255,255,255,0.08);font-size:11px;color:#94b0cb;">
-              <span>Lead calificado → Etapa: Propuesta Enviada</span>
-              <span style="color:#5eead4;font-weight:700;">Tomar control humano</span>
+
+            <div class="lp-stage-body">
+              <!-- Stage 1 -->
+              <div class="lp-sim-pane active" data-pane="0">
+                <div class="lp-sim-meta">
+                  <span>CANAL · WHATSAPP CLOUD API</span>
+                  <span>SLA 00:01</span>
+                </div>
+                <div class="lp-sim-bubble in">
+                  <strong>Grupo Industrial Norte (+52 55 4812 9014)</strong><br>
+                  Hola, tenemos 12 vendedores y recibimos cerca de 400 mensajes diarios. ¿Podemos centralizar WhatsApp y llevar seguimiento de cotizaciones?
+                </div>
+                <div class="lp-sim-float-card">
+                  <div>
+                    <div class="lp-sf-k">ORIGEN</div>
+                    <div class="lp-sf-v">Meta Ads</div>
+                  </div>
+                  <div>
+                    <div class="lp-sf-k">ESTADO</div>
+                    <div class="lp-sf-v" style="color:#34d399;">Detectado</div>
+                  </div>
+                  <div>
+                    <div class="lp-sf-k">TENANT</div>
+                    <div class="lp-sf-v">Aislado</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Stage 2 -->
+              <div class="lp-sim-pane" data-pane="1">
+                <div class="lp-sim-meta">
+                  <span>ASISTENTE IA · CONOCIMIENTO VERIFICADO</span>
+                  <span>2.8s</span>
+                </div>
+                <div class="lp-sim-bubble out">
+                  <strong>Algorithm IA:</strong> Claro. Con 12 asesores y 400 conversaciones al día recomendamos Plan Growth + Implementación Nivel 2. Ya registré tus datos en el CRM. ¿Prefieres demo hoy a las 16:30 o mañana a las 11:00?
+                </div>
+                <div class="lp-sim-float-card">
+                  <div>
+                    <div class="lp-sf-k">EQUIPO</div>
+                    <div class="lp-sf-v">12 asesores</div>
+                  </div>
+                  <div>
+                    <div class="lp-sf-k">CALIFICACIÓN</div>
+                    <div class="lp-sf-v" style="color:#34d399;">94 / 100</div>
+                  </div>
+                  <div>
+                    <div class="lp-sf-k">GUARDRAILS</div>
+                    <div class="lp-sf-v">Verificado</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Stage 3 -->
+              <div class="lp-sim-pane" data-pane="2">
+                <div class="lp-sim-meta">
+                  <span>CRM KANBAN · ACTUALIZACIÓN AUTOMÁTICA</span>
+                  <span>+1 OPORTUNIDAD</span>
+                </div>
+                <div class="lp-mini-kanban">
+                  <div class="lp-mk-col">
+                    <div class="lp-mk-head"><span>NUEVO</span><span>14</span></div>
+                    <div class="lp-mk-deal" style="opacity:0.55;">
+                      <div style="font-weight:600;color:#cbd5e1;">Clínica Del Valle</div>
+                      <div class="mono" style="font-size:10.5px;color:#8ea0b5;margin-top:3px;">$19,500 MXN</div>
+                    </div>
+                  </div>
+                  <div class="lp-mk-col highlight">
+                    <div class="lp-mk-head"><span style="color:#34d399;">PROPUESTA</span><span style="color:#34d399;">6</span></div>
+                    <div class="lp-mk-deal" style="border-color:rgba(39,183,141,0.5);">
+                      <div style="font-weight:700;color:#ffffff;">Grupo Industrial Norte</div>
+                      <div class="mono" style="font-size:11px;color:#34d399;margin-top:4px;">$42,000 MXN</div>
+                      <div style="font-size:10px;color:#93a7be;margin-top:4px;">Asesor asignado · WhatsApp</div>
+                    </div>
+                  </div>
+                  <div class="lp-mk-col">
+                    <div class="lp-mk-head"><span>GANADO</span><span>9</span></div>
+                    <div class="lp-mk-deal" style="opacity:0.75;">
+                      <div style="font-weight:600;color:#cbd5e1;">Distribuidora Alfa</div>
+                      <div class="mono" style="font-size:10.5px;color:#34d399;margin-top:3px;">$75,000 MXN</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Stage 4 -->
+              <div class="lp-sim-pane" data-pane="3">
+                <div class="lp-sim-meta">
+                  <span>CIERRE COMERCIAL · CONTROL HUMANO</span>
+                  <span style="color:#34d399;">ORDEN PAGADA</span>
+                </div>
+                <div class="lp-sim-bubble out">
+                  <strong>Control Humano Activo (Director Comercial):</strong> Propuesta confirmada y transferencia recibida. Orden #AG-1048 generada y proyecto asignado a especialistas.
+                </div>
+                <div class="lp-sim-float-card">
+                  <div>
+                    <div class="lp-sf-k">ORDEN</div>
+                    <div class="lp-sf-v">#AG-1048</div>
+                  </div>
+                  <div>
+                    <div class="lp-sf-k">MONTO</div>
+                    <div class="lp-sf-v" style="color:#34d399;">$42,000 MXN</div>
+                  </div>
+                  <div>
+                    <div class="lp-sf-k">CONTABLE</div>
+                    <div class="lp-sf-v">CSV Listo</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="lp-stage-foot">
+                <span>Flujo real en producción · Sin pérdida de prospectos</span>
+                <span class="mono" style="color:#34d399;">99.9% SLA</span>
+              </div>
             </div>
           </div>
         </div>
       </div>
     </section>
 
+    <!-- Architecture Capabilities Bar -->
+    <section id="arquitectura" class="lp-arch-strip" aria-label="Capacidades de arquitectura">
+      <div class="lp-wrap lp-arch-grid">
+        <div class="lp-arch-item">
+          <span class="lp-arch-title">WhatsApp Oficial</span>
+          <span class="lp-arch-sub">Meta Cloud API + HMAC</span>
+        </div>
+        <div class="lp-arch-item">
+          <span class="lp-arch-title">CRM &amp; Pipeline</span>
+          <span class="lp-arch-sub">Kanban + atribución Ads</span>
+        </div>
+        <div class="lp-arch-item">
+          <span class="lp-arch-title">Inventario y Órdenes</span>
+          <span class="lp-arch-sub">Reservas + kardex + CSV</span>
+        </div>
+        <div class="lp-arch-item">
+          <span class="lp-arch-title">Embudos Comerciales</span>
+          <span class="lp-arch-sub">WhatsApp + Email + SMS</span>
+        </div>
+        <div class="lp-arch-item">
+          <span class="lp-arch-title">Seguridad Multi-tenant</span>
+          <span class="lp-arch-sub">AES-256 + RBAC estricto</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- How it works: Asymmetric Editorial Bento Grid -->
     <section id="como-funciona" class="lp-sec">
       <div class="lp-wrap">
         <div class="lp-sec-head">
-          <span class="lp-eyebrow-sm">VISIÓN Y FLUJO OPERATIVO</span>
-          <h2>De primer mensaje a venta cobrada sin perder prospectos</h2>
-          <p>Elimina respuestas lentas, chats perdidos en celulares personales y hojas de Excel desactualizadas.</p>
+          <span class="lp-eyebrow">ARQUITECTURA OPERATIVA</span>
+          <h2>De primer mensaje a ingreso registrado, sin hojas de cálculo.</h2>
+          <p>Cada módulo comparte la misma base de datos aislada por empresa para que ventas, operación y dirección vean la verdad en tiempo real.</p>
         </div>
-        <div class="lp-steps">
-          <div class="lp-step">
-            <div class="lp-step-num">1</div>
-            <h3 style="margin:0 0 8px;">Conecta tu WhatsApp oficial</h3>
-            <p style="margin:0;color:var(--muted);font-size:13.5px;">Vincula tu operación en minutos o deja que nuestros especialistas realicen la implementación llave en mano por ti.</p>
-          </div>
-          <div class="lp-step">
-            <div class="lp-step-num">2</div>
-            <h3 style="margin:0 0 8px;">La IA atiende, califica y da seguimiento</h3>
-            <p style="margin:0;color:var(--muted);font-size:13.5px;">Responde al instante con tu base de conocimiento, guarda leads en el CRM y dispara embudos automáticos por WhatsApp y correo.</p>
-          </div>
-          <div class="lp-step">
-            <div class="lp-step-num">3</div>
-            <h3 style="margin:0 0 8px;">Control humano y cierre con trazabilidad</h3>
-            <p style="margin:0;color:var(--muted);font-size:13.5px;">Tus asesores toman el control en un toque, registran la orden, descuentan inventario y exportan reportes listos para contabilidad.</p>
-          </div>
+
+        <div class="lp-bento">
+          <article class="lp-bento-card lp-span-7">
+            <div>
+              <span class="lp-bento-num">01 · RECEPCIÓN Y CALIFICACIÓN IA</span>
+              <h3>Responde en segundos con reglas estrictas de tu negocio</h3>
+              <p>Tu asistente consulta únicamente tu base de conocimiento aprobada, califica presupuesto y necesidad, y permite que cualquier vendedor tome el control humano en un clic.</p>
+            </div>
+            <div class="lp-bento-visual">
+              <div class="lp-flow-nodes">
+                <div class="lp-flow-node">
+                  <div class="mono" style="font-size:10px;color:var(--muted);">ENTRADA</div>
+                  <div style="font-weight:700;font-size:13px;margin-top:3px;">WhatsApp / IG / FB</div>
+                  <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">Webhook verificado</div>
+                </div>
+                <div class="lp-flow-node" style="border-color:var(--brand-border);">
+                  <div class="mono" style="font-size:10px;color:var(--brand);">MOTOR IA</div>
+                  <div style="font-weight:700;font-size:13px;margin-top:3px;">Guardrails activos</div>
+                  <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">Anti-alucinación</div>
+                </div>
+                <div class="lp-flow-node">
+                  <div class="mono" style="font-size:10px;color:var(--muted);">TRASPASO</div>
+                  <div style="font-weight:700;font-size:13px;margin-top:3px;">Control humano</div>
+                  <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">Pausa IA al instante</div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <article class="lp-bento-card lp-span-5">
+            <div>
+              <span class="lp-bento-num">02 · CRM &amp; PIPELINE VISUAL</span>
+              <h3>Cero captura manual para tus vendedores</h3>
+              <p>Cada prospecto entra clasificado por etapa, canal y campaña con notas internas y responsable asignado.</p>
+            </div>
+            <div class="lp-bento-visual">
+              <div class="lp-ledger-row">
+                <span><strong>Grupo Industrial Norte</strong><br><small style="color:var(--muted);">Propuesta · WhatsApp</small></span>
+                <span class="mono tabular" style="font-weight:700;color:var(--brand);">$42,000</span>
+              </div>
+              <div class="lp-ledger-row">
+                <span><strong>Logística Bajío SA</strong><br><small style="color:var(--muted);">Calificado · Meta Ads</small></span>
+                <span class="mono tabular" style="font-weight:700;">$75,000</span>
+              </div>
+              <div class="lp-ledger-row">
+                <span><strong>Clínica Dental Sur</strong><br><small style="color:var(--muted);">Cerrado · Organico</small></span>
+                <span class="mono tabular" style="font-weight:700;">$19,500</span>
+              </div>
+            </div>
+          </article>
+
+          <article class="lp-bento-card lp-span-5">
+            <div>
+              <span class="lp-bento-num">03 · INVENTARIO, ÓRDENES Y CONTABILIDAD</span>
+              <h3>Stock real, reservas por orden y exportación CSV</h3>
+              <p>Descuenta inventario reservado al confirmar cada pedido, ejecuta conteos ciegos auditables y entrega reportes limpios a tu contador.</p>
+            </div>
+            <div class="lp-bento-visual">
+              <div class="lp-ledger-row">
+                <span class="mono" style="font-size:12px;">SKU-401 · Kit Pro</span>
+                <span class="mono tabular" style="font-size:12px;color:var(--brand);">Disp. 42 / Res. 6</span>
+              </div>
+              <div class="lp-ledger-row">
+                <span class="mono" style="font-size:12px;">SKU-118 · Unidad Base</span>
+                <span class="mono tabular" style="font-size:12px;">Disp. 19 / Res. 4</span>
+              </div>
+              <div class="lp-ledger-row">
+                <span style="font-size:12px;color:var(--muted);">Corte contable mensual</span>
+                <span class="mono" style="font-size:11px;color:var(--brand);font-weight:700;">EXPORTAR CSV</span>
+              </div>
+            </div>
+          </article>
+
+          <article class="lp-bento-card lp-span-7">
+            <div>
+              <span class="lp-bento-num">04 · EMBUDOS AUTOMATIZADOS Y SEGURIDAD DE NIVEL BANCARIO</span>
+              <h3>Seguimiento disciplinado con aislamiento total de datos</h3>
+              <p>Recupera cotizaciones abiertas con secuencias programadas por WhatsApp, correo corporativo con tu dominio y SMS. Todo protegido con permisos por rol, TLS 1.3 y respaldos cifrados.</p>
+            </div>
+            <div class="lp-bento-visual">
+              <div class="lp-flow-nodes">
+                <div class="lp-flow-node">
+                  <div class="mono" style="font-size:10px;color:var(--brand);">DÍA 0</div>
+                  <div style="font-weight:700;font-size:13px;margin-top:3px;">WhatsApp inmediato</div>
+                  <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">Envío de cotización</div>
+                </div>
+                <div class="lp-flow-node">
+                  <div class="mono" style="font-size:10px;color:var(--brand);">DÍA 2</div>
+                  <div style="font-weight:700;font-size:13px;margin-top:3px;">Correo corporativo</div>
+                  <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">Casos y garantías</div>
+                </div>
+                <div class="lp-flow-node">
+                  <div class="mono" style="font-size:10px;color:var(--brand);">DÍA 5</div>
+                  <div style="font-weight:700;font-size:13px;margin-top:3px;">Escalamiento asesor</div>
+                  <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">Alerta en Inbox</div>
+                </div>
+              </div>
+            </div>
+          </article>
         </div>
       </div>
     </section>
 
-    <section id="modulos" class="lp-sec">
-      <div class="lp-wrap">
-        <div class="lp-sec-head">
-          <span class="lp-eyebrow-sm">ECOSISTEMA COMPLETO</span>
-          <h2>Todo tu departamento comercial en un solo panel</h2>
-          <p>Diseñado con arquitectura empresarial, cifrado AES-256 y control de permisos por rol (Dueño, Administrador y Agente).</p>
-        </div>
-        <div class="lp-mod-grid">
-          <div class="lp-mod-card"><div class="lp-mod-ico">{UI_ICONS["inbox"]}</div><h3 style="margin:4px 0 0;">Inbox Omnicanal</h3><p style="margin:0;color:var(--muted);font-size:13px;">Atiende WhatsApp, Instagram, Messenger y Chat Web en tiempo real con traspaso instantáneo IA ↔ Humano.</p></div>
-          <div class="lp-mod-card"><div class="lp-mod-ico">{UI_ICONS["crm"]}</div><h3 style="margin:4px 0 0;">CRM & Pipeline</h3><p style="margin:0;color:var(--muted);font-size:13px;">Tablero Kanban y tabla con etapas de venta, notas internas, asignación de asesores y atribución de campañas Ads.</p></div>
-          <div class="lp-mod-card"><div class="lp-mod-ico">{UI_ICONS["funnels"]}</div><h3 style="margin:4px 0 0;">Embudos Comerciales</h3><p style="margin:0;color:var(--muted);font-size:13px;">Secuencias automatizadas de seguimiento por WhatsApp, correo corporativo con tu marca y SMS de respaldo.</p></div>
-          <div class="lp-mod-card"><div class="lp-mod-ico">{UI_ICONS["orders"]}</div><h3 style="margin:4px 0 0;">Ventas y Órdenes</h3><p style="margin:0;color:var(--muted);font-size:13px;">Control de cobros, guías de envío y exportación CSV limpia lista para tu equipo contable.</p></div>
-          <div class="lp-mod-card"><div class="lp-mod-ico">{UI_ICONS["inventory"]}</div><h3 style="margin:4px 0 0;">Inventario y Stock</h3><p style="margin:0;color:var(--muted);font-size:13px;">Stock físico, reservas por orden, kardex inmutable y conteos ciegos auditables por bodega.</p></div>
-          <div class="lp-mod-card"><div class="lp-mod-ico">{UI_ICONS["knowledge"]}</div><h3 style="margin:4px 0 0;">Base de Conocimiento IA</h3><p style="margin:0;color:var(--muted);font-size:13px;">Entrena a tu asistente con tus precios, políticas y catálogo con reglas estrictas de seguridad anti-alucinación.</p></div>
-        </div>
-      </div>
-    </section>
-
+    <!-- Transparent Pricing: SaaS Monthly + 3-Level Specialist Setup -->
     <section id="precios" class="lp-sec">
       <div class="lp-wrap">
-        <div class="lp-sec-head">
-          <span class="lp-eyebrow-sm">PRECIOS TRANSPARENTES</span>
-          <h2>Planes mensuales flexibles + Implementación por Especialistas</h2>
-          <p style="margin-bottom:18px;">Elige la moneda para ver la inversión exacta de tu suscripción mensual y de nuestros paquetes Llave en Mano.</p>
+        <div class="lp-sec-head center">
+          <span class="lp-eyebrow">INVERSIÓN TRANSPARENTE</span>
+          <h2>Suscripción SaaS mensual + Implementación Llave en Mano</h2>
+          <p>Alterna entre Pesos Mexicanos y Dólares para evaluar tanto tu licencia mensual como la configuración inicial realizada por especialistas.</p>
           <div class="lp-curr-switch" role="group" aria-label="Selector de moneda">
-            <button type="button" class="lp-curr-btn active" data-lp-curr="MXN">Pesos (MXN)</button>
-            <button type="button" class="lp-curr-btn" data-lp-curr="USD">Dólares (USD)</button>
+            <button type="button" class="lp-curr-btn active" data-lp-curr="MXN">MXN</button>
+            <button type="button" class="lp-curr-btn" data-lp-curr="USD">USD</button>
           </div>
         </div>
 
         <div class="lp-plans-grid">{saas_cards}</div>
 
         <div id="especialistas" class="lp-vip-wrap">
-          <div style="display:flex;justify-content:space-between;align-items:flex-end;flex-wrap:wrap;gap:14px;">
+          <div class="lp-vip-top">
             <div>
-              <span class="badge" style="background:rgba(39,183,141,0.22);color:#5eead4;border-color:rgba(39,183,141,0.38);">PAGO ÚNICO · HECHO POR ESPECIALISTAS</span>
-              <h2 style="margin:10px 0 6px;color:#ffffff;font-size:28px;">Configuración Inicial Llave en Mano (3 Niveles)</h2>
-              <p style="margin:0;color:#b8cbe0;font-size:14px;max-width:680px;">¿Prefieres que nuestro equipo técnico y comercial diseñe, conecte, entrene y entregue tu operación lista para vender?</p>
+              <span class="lp-vip-level mono">PAGO ÚNICO · HECHO POR ESPECIALISTAS</span>
+              <h2>Configuración Inicial Llave en Mano</h2>
+              <p>Nuestro equipo técnico y comercial configura tus canales, entrena tu agente IA con la información real de tu empresa, diseña tus embudos y entrega la operación lista para vender.</p>
             </div>
-            <a href="{html.escape(wa_hero_url, quote=True)}" target="_blank" rel="noopener" class="btn btn-ghost" style="background:rgba(255,255,255,0.08);color:#fff;border-color:rgba(255,255,255,0.22);">WhatsApp {html.escape(SALES_WHATSAPP_DISPLAY)}</a>
+            <a href="{html.escape(wa_hero_url, quote=True)}" target="_blank" rel="noopener" class="btn lp-vip-secondary" style="width:auto;padding:0 16px;">WhatsApp {html.escape(SALES_WHATSAPP_DISPLAY)}</a>
           </div>
           <div class="lp-vip-grid">{vip_cards}</div>
         </div>
+      </div>
+    </section>
+
+    <!-- Real B2B FAQ -->
+    <section id="preguntas" class="lp-sec">
+      <div class="lp-wrap">
+        <div class="lp-sec-head center">
+          <span class="lp-eyebrow">PREGUNTAS FRECUENTES</span>
+          <h2>Respuestas claras antes de implementar</h2>
+          <p>Tiempos de entrega, propiedad de datos, cumplimiento oficial con Meta y operación diaria.</p>
+        </div>
+        <div class="lp-faq-list">{faq_html}</div>
       </div>
     </section>
   </main>
 
   <footer class="lp-footer">
     <div class="lp-wrap lp-foot-grid">
-      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+      <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
         {brand_logo_html(24)}
-        <span>© 2026 Algorithm Soluciones · Todos los derechos reservados.</span>
+        <span>© 2026 Algorithm Soluciones. Todos los derechos reservados.</span>
       </div>
-      <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:center;">
-        <a href="/privacidad" style="text-decoration:none;">Política de Privacidad</a>
-        <a href="/terminos" style="text-decoration:none;">Condiciones del Servicio</a>
-        <a href="mailto:{html.escape(SALES_CONTACT_EMAIL)}" style="text-decoration:none;">{html.escape(SALES_CONTACT_EMAIL)}</a>
-        <a href="https://wa.me/{wa_num}" target="_blank" rel="noopener" style="text-decoration:none;color:var(--brand);font-weight:700;">WhatsApp {html.escape(SALES_WHATSAPP_DISPLAY)}</a>
+      <div class="lp-foot-links">
+        <a href="/privacidad">Política de Privacidad</a>
+        <a href="/terminos">Condiciones del Servicio</a>
+        <a href="mailto:{html.escape(SALES_CONTACT_EMAIL)}">{html.escape(SALES_CONTACT_EMAIL)}</a>
+        <a href="https://wa.me/{wa_num}" target="_blank" rel="noopener" class="mono" style="color:var(--brand);font-weight:700;">WhatsApp {html.escape(SALES_WHATSAPP_DISPLAY)}</a>
       </div>
     </div>
   </footer>
 
-  <!-- Floating Public AI Commercial Assistant -->
+  <!-- Discreet Floating Commercial AI Assistant -->
   <button type="button" id="lpAiFab" class="lp-ai-fab" aria-expanded="false">
-    {UI_ICONS["inbox"]}<span>Asistente Algorithm IA</span>
+    <span class="lp-ai-fab-dot" aria-hidden="true"></span>
+    <span>Asistente Comercial Algorithm</span>
   </button>
-  <div id="lpAiPanel" class="lp-ai-panel" role="dialog" aria-label="Asistente Algorithm IA">
+  <div id="lpAiPanel" class="lp-ai-panel" role="dialog" aria-label="Asistente Comercial Algorithm">
     <div class="lp-ai-head">
       <div>
-        <div style="font-weight:700;font-size:14px;">Asistente Algorithm IA</div>
-        <div style="font-size:11px;color:#94b0cb;">Te ayudo a elegir plan e implementación</div>
+        <div style="font-weight:700;font-size:13.5px;">Asistente Comercial Algorithm</div>
+        <div style="font-size:11px;color:#93a7be;">Planes, arquitectura e implementación</div>
       </div>
-      <button type="button" id="lpAiClose" class="btn btn-ghost" style="min-height:32px;padding:4px 8px;color:#fff;border-color:rgba(255,255,255,0.2);">{UI_ICONS["x"]}</button>
+      <button type="button" id="lpAiClose" class="btn btn-ghost" style="min-height:30px;padding:4px 8px;color:#fff;border-color:rgba(255,255,255,0.18);background:transparent;">{UI_ICONS["x"]}</button>
     </div>
     <div id="lpAiMsgs" class="lp-ai-msgs">
-      <div class="lp-ai-bubble bot">¡Hola! Soy el asistente de Algorithm Growth OS. Pregúntame sobre planes, cómo conectamos WhatsApp o qué nivel de Configuración Inicial te conviene según el tamaño de tu negocio.</div>
+      <div class="lp-ai-bubble bot">Hola. Soy el Asistente Comercial de Algorithm Growth OS. Pregúntame por planes mensuales, tiempos de implementación o qué nivel de Configuración Inicial se ajusta al volumen de tu empresa.</div>
     </div>
     <div class="lp-ai-lead-row">
       <input id="lpLeadName" class="input" placeholder="Tu nombre (opcional)" maxlength="80" style="min-height:34px;padding:5px 8px;font-size:12px;">
@@ -515,25 +1774,112 @@ def render_public_landing_page() -> str:
       <input id="lpLeadWa" class="input" placeholder="Tu WhatsApp (ej. +52...)" maxlength="30" style="grid-column:1 / -1;min-height:34px;padding:5px 8px;font-size:12px;">
     </div>
     <form id="lpAiForm" class="lp-ai-form">
-      <input id="lpAiInput" class="input" placeholder="Escribe tu duda (máx. 400 caracteres)..." maxlength="400" required style="min-height:38px;font-size:13px;">
+      <input id="lpAiInput" class="input" placeholder="Escribe tu consulta (máx. 400 caracteres)..." maxlength="400" required style="min-height:38px;font-size:13px;">
       <button type="submit" id="lpAiSend" class="btn btn-primary" style="min-height:38px;padding:0 14px;">Enviar</button>
     </form>
   </div>
 
   <script>
     (function() {{
-      // Currency switcher MXN / USD
-      var btns = document.querySelectorAll("[data-lp-curr]");
+      // 1) Theme Toggle (Light / Dark)
+      var SUN_SVG = '{UI_ICONS["sun"]}';
+      var MOON_SVG = '{UI_ICONS["moon"]}';
+      var themeBtn = document.getElementById("lpThemeBtn");
+      function syncThemeIcon() {{
+        if (!themeBtn) return;
+        var cur = document.documentElement.getAttribute("data-theme") || "light";
+        themeBtn.innerHTML = cur === "light" ? MOON_SVG : SUN_SVG;
+      }}
+      if (themeBtn) {{
+        themeBtn.addEventListener("click", function() {{
+          var cur = document.documentElement.getAttribute("data-theme") || "light";
+          var next = cur === "light" ? "dark" : "light";
+          document.documentElement.setAttribute("data-theme", next);
+          try {{ localStorage.setItem("af_theme", next); }} catch (e) {{}}
+          syncThemeIcon();
+        }});
+        syncThemeIcon();
+      }}
+
+      // 2) Interactive 3D Hero Stage (60fps rAF tilt + specular glare + 4-stage flow)
+      var stageWrap = document.getElementById("lpHeroStage3D");
+      var stageCard = document.getElementById("lpStageCard");
+      var reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (stageWrap && stageCard && !reducedMotion) {{
+        var targetRx = 0, targetRy = 0, curRx = 0, curRy = 0, rafId = 0;
+        function tick() {{
+          curRx += (targetRx - curRx) * 0.14;
+          curRy += (targetRy - curRy) * 0.14;
+          stageCard.style.transform = "rotateX(" + curRx.toFixed(2) + "deg) rotateY(" + curRy.toFixed(2) + "deg)";
+          if (Math.abs(targetRx - curRx) > 0.03 || Math.abs(targetRy - curRy) > 0.03) {{
+            rafId = requestAnimationFrame(tick);
+          }} else {{
+            rafId = 0;
+          }}
+        }}
+        stageWrap.addEventListener("mousemove", function(ev) {{
+          if (window.innerWidth <= 980) return;
+          var rect = stageWrap.getBoundingClientRect();
+          var x = (ev.clientX - rect.left) / rect.width;
+          var y = (ev.clientY - rect.top) / rect.height;
+          targetRy = (x - 0.5) * 11;
+          targetRx = (0.5 - y) * 9;
+          stageCard.style.setProperty("--mx", (x * 100).toFixed(1) + "%");
+          stageCard.style.setProperty("--my", (y * 100).toFixed(1) + "%");
+          if (!rafId) rafId = requestAnimationFrame(tick);
+        }});
+        stageWrap.addEventListener("mouseleave", function() {{
+          targetRx = 0;
+          targetRy = 0;
+          if (!rafId) rafId = requestAnimationFrame(tick);
+        }});
+      }}
+
+      var stageTabs = document.querySelectorAll(".lp-stage-tab");
+      var stagePanes = document.querySelectorAll(".lp-sim-pane");
+      var curStage = 0;
+      var stagePaused = false;
+      function setStage(idx) {{
+        curStage = idx;
+        stageTabs.forEach(function(t) {{
+          var on = Number(t.getAttribute("data-stage")) === idx;
+          t.classList.toggle("active", on);
+          t.setAttribute("aria-selected", on ? "true" : "false");
+        }});
+        stagePanes.forEach(function(p) {{
+          p.classList.toggle("active", Number(p.getAttribute("data-pane")) === idx);
+        }});
+      }}
+      stageTabs.forEach(function(t) {{
+        t.addEventListener("click", function() {{
+          stagePaused = true;
+          setStage(Number(t.getAttribute("data-stage") || 0));
+        }});
+      }});
+      if (stageWrap) {{
+        stageWrap.addEventListener("mouseenter", function() {{ stagePaused = true; }});
+        stageWrap.addEventListener("mouseleave", function() {{ stagePaused = false; }});
+      }}
+      if (stageTabs.length === 4 && !reducedMotion) {{
+        setInterval(function() {{
+          if (!stagePaused) setStage((curStage + 1) % 4);
+        }}, 4200);
+      }}
+
+      // 3) Currency Switcher MXN / USD
+      var currBtns = document.querySelectorAll("[data-lp-curr]");
       function setCurr(c) {{
-        btns.forEach(function(b) {{ b.classList.toggle("active", b.getAttribute("data-lp-curr") === c); }});
+        currBtns.forEach(function(b) {{ b.classList.toggle("active", b.getAttribute("data-lp-curr") === c); }});
         var attr = c === "USD" ? "data-price-usd" : "data-price-mxn";
         document.querySelectorAll("[" + attr + "]").forEach(function(el) {{
           el.textContent = el.getAttribute(attr) || el.textContent;
         }});
       }}
-      btns.forEach(function(b) {{ b.addEventListener("click", function() {{ setCurr(b.getAttribute("data-lp-curr")); }}); }});
+      currBtns.forEach(function(b) {{
+        b.addEventListener("click", function() {{ setCurr(b.getAttribute("data-lp-curr")); }});
+      }});
 
-      // Public AI Assistant Widget
+      // 4) Public Commercial AI Assistant Widget
       var fab = document.getElementById("lpAiFab");
       var panel = document.getElementById("lpAiPanel");
       var closeBtn = document.getElementById("lpAiClose");
@@ -541,6 +1887,7 @@ def render_public_landing_page() -> str:
       var inp = document.getElementById("lpAiInput");
       var msgs = document.getElementById("lpAiMsgs");
       var sendBtn = document.getElementById("lpAiSend");
+
       function addBubble(text, cls, waUrl) {{
         var div = document.createElement("div");
         div.className = "lp-ai-bubble " + cls;
@@ -571,7 +1918,10 @@ def render_public_landing_page() -> str:
         }});
       }}
       if (closeBtn && panel) {{
-        closeBtn.addEventListener("click", function() {{ panel.classList.remove("open"); }});
+        closeBtn.addEventListener("click", function() {{
+          panel.classList.remove("open");
+          if (fab) fab.setAttribute("aria-expanded", "false");
+        }});
       }}
       if (form) {{
         form.addEventListener("submit", function(ev) {{
@@ -607,19 +1957,19 @@ def render_public_landing_page() -> str:
       }}
     }})();
   </script>
-  {THEME_TOGGLE_SCRIPT}
 </body>
 </html>"""
 
 
 @router.get("/", response_class=HTMLResponse)
 async def public_home(request: Request):
-    # Si ya tiene sesión activa válida, redirige directo a /inbox o /onboarding
+    # Navegación inteligente: "/" SIEMPRE muestra la Landing Page (nunca encierra al usuario).
+    # Si existe sesión activa válida, el encabezado muestra "Ir a mi Panel →".
+    panel_href = ""
     if request.cookies.get(COOKIE_NAME):
         try:
             tenant = await _resolve_authenticated_tenant(request)
-            dest = "/inbox" if tenant.get("onboarding_completed") else "/onboarding"
-            return RedirectResponse(url=dest, status_code=303)
+            panel_href = "/inbox" if tenant.get("onboarding_completed") else "/onboarding"
         except Exception:
-            pass
-    return HTMLResponse(content=render_public_landing_page())
+            panel_href = ""
+    return HTMLResponse(content=render_public_landing_page(panel_href=panel_href))
