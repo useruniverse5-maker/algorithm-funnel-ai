@@ -16,6 +16,12 @@ def test_healthz_returns_minimal_payload_without_metadata():
     assert r2.status_code == 200
     assert r2.json() == {"status": "ok"}
 
+    # UptimeRobot & external monitors often probe with HEAD
+    r1_head = client.head("/healthz")
+    assert r1_head.status_code == 200
+    r2_head = client.head("/health")
+    assert r2_head.status_code == 200
+
 
 def test_security_headers_and_strict_cors():
     client = TestClient(main_mod.app)

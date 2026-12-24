@@ -1408,12 +1408,12 @@ async def _issue_session_on_response(
 
 
 # --- Health & Legal (Public Landing "/" lives in app.modules.public_landing) ---
-@app.get("/healthz")
+@app.api_route("/healthz", methods=["GET", "HEAD"])
 async def healthz_check():
     return {"status": "ok"}
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health_check():
     return {"status": "ok"}
 
