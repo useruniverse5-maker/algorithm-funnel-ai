@@ -10,6 +10,7 @@ from app.processor import (
     init_http_client,
     process_incoming_message,
     process_meta_lead_ad_event,
+    process_whatsapp_echo,
 )
 from app.redis_client import close_redis, dequeue_job, init_redis
 
@@ -66,6 +67,12 @@ async def run_worker() -> None:
                     await process_meta_lead_ad_event(
                         job["leadgen_id"], job.get("channel_account_id", "")
                     )
+                elif job.get("event_type") == "whatsapp_echo":
+                    await process_whatsapp_echo(
+                        user_phone=job["user_phone"],
+                        text=job["text"],
+                        channel_account_id=job.get("channel_account_id"),
+                    )
                 else:
                     await process_incoming_message(
                         user_phone=job["sender_id"],
@@ -73,6 +80,7 @@ async def run_worker() -> None:
                         text=job["text"],
                         channel=job.get("channel", "whatsapp"),
                         channel_account_id=job.get("channel_account_id"),
+                        media_type=job.get("media_type", ""),
                     )
             except Exception as exc:
                 print(f"[WORKER JOB ERROR]: {exc}", flush=True)

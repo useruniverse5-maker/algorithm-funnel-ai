@@ -1829,6 +1829,41 @@ async def is_db_conversation_paused(tenant_id: str, channel: str, user_phone: st
         return bool(val)
 
 
+async def find_existing_conversation_phone(
+    tenant_id: str, channel: str, raw_phone: str
+) -> str:
+    """Matches an existing WhatsApp thread even across Mexico 521/52 or '+' formatting variants."""
+    clean = str(raw_phone or "").strip()
+    if not clean or not _pool:
+        return clean
+    digits = "".join(ch for ch in clean if ch.isdigit())
+    candidates = [clean]
+    if digits and digits not in candidates:
+        candidates.append(digits)
+    if digits and f"+{digits}" not in candidates:
+        candidates.append(f"+{digits}")
+    if digits.startswith("521") and len(digits) == 13:
+        alt = "52" + digits[3:]
+        candidates.extend([alt, f"+{alt}"])
+    elif digits.startswith("52") and len(digits) == 12:
+        alt = "521" + digits[2:]
+        candidates.extend([alt, f"+{alt}"])
+
+    async with _pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT user_phone FROM conversations
+            WHERE tenant_id = $1 AND channel = $2 AND user_phone = ANY($3::text[])
+            ORDER BY updated_at DESC
+            LIMIT 1;
+            """,
+            tenant_id,
+            channel,
+            candidates,
+        )
+        return str(row["user_phone"]) if row else clean
+
+
 LEAD_STATUSES = (
     "Nuevo",
     "Calificado",

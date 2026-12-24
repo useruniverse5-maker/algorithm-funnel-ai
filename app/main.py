@@ -165,6 +165,7 @@ from app.processor import (
     close_http_client,
     init_http_client,
     process_incoming_message,
+    process_whatsapp_echo,
     send_outbound_message,
     set_ai_paused,
 )
@@ -3043,6 +3044,21 @@ async def unified_meta_webhook(
                     "channel_account_id": ev["channel_account_id"],
                 }
             )
+        elif ev.get("event_type") == "whatsapp_echo":
+            echo_job = {
+                "event_type": "whatsapp_echo",
+                "channel": "whatsapp",
+                "channel_account_id": ev["channel_account_id"],
+                "user_phone": ev["user_phone"],
+                "text": ev["text"][:MAX_MESSAGE_CHARS],
+            }
+            if not await enqueue_job(echo_job):
+                background_tasks.add_task(
+                    process_whatsapp_echo,
+                    ev["user_phone"],
+                    ev["text"][:MAX_MESSAGE_CHARS],
+                    ev["channel_account_id"],
+                )
         else:
             job = {
                 "event_type": "chat_message",
@@ -3051,6 +3067,7 @@ async def unified_meta_webhook(
                 "sender_id": ev["sender_id"],
                 "sender_name": ev["sender_name"],
                 "text": ev["text"][:MAX_MESSAGE_CHARS],
+                "media_type": ev.get("media_type", ""),
             }
             if not await enqueue_job(job):
                 background_tasks.add_task(
@@ -3060,6 +3077,10 @@ async def unified_meta_webhook(
                     ev["text"][:MAX_MESSAGE_CHARS],
                     ev["channel"],
                     ev["channel_account_id"],
+                    None,
+                    None,
+                    None,
+                    ev.get("media_type", ""),
                 )
     return {"status": "accepted", "events_processed": len(events)}
 

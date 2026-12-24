@@ -16,6 +16,7 @@ from app.core.realtime import inbox_hub
 from app.database import (
     advance_funnel_run,
     enqueue_funnel_runs_for_trigger,
+    find_existing_conversation_phone,
     get_agent_by_id,
     get_default_web_agent,
     get_monthly_usage_count,
@@ -155,6 +156,66 @@ async def _run_agent_with_fallback(prompt: str, deps: AgentDependencies) -> Supp
     )
 
 
+_MEDIA_ACK_LABELS = {
+    "audio": "tu nota de voz",
+    "image": "tu imagen",
+    "document": "tu documento",
+    "video": "tu video",
+    "location": "tu ubicación",
+    "sticker": "tu mensaje",
+}
+
+
+async def process_whatsapp_echo(
+    user_phone: str,
+    text: str,
+    channel_account_id: Optional[str] = None,
+) -> bool:
+    """Processes WhatsApp Coexistence echoes (messages sent from the business mobile app).
+
+    Saves the message as outbound in /inbox and pauses AI so the bot never talks over the human owner.
+    """
+    clean_phone = str(user_phone or "").strip()
+    clean_text = str(text or "").strip()[:1500]
+    if not clean_phone or not clean_text:
+        return False
+
+    agent_cfg = await resolve_agent_for_webhook("whatsapp", channel_account_id)
+    if not agent_cfg:
+        return False
+
+    tenant_id = agent_cfg["tenant_id"]
+    canonical_phone = await find_existing_conversation_phone(
+        tenant_id, "whatsapp", clean_phone
+    )
+    sender_label = "Asesor (WhatsApp móvil)"
+    await save_message(
+        tenant_id,
+        "whatsapp",
+        canonical_phone,
+        "Usuario",
+        sender_label,
+        clean_text,
+        "human_reply",
+    )
+    await set_ai_paused(tenant_id, "whatsapp", canonical_phone, True)
+    if canonical_phone != clean_phone:
+        await set_ai_paused(tenant_id, "whatsapp", clean_phone, True)
+
+    await inbox_hub.publish(
+        tenant_id,
+        "inbox.message",
+        {
+            "channel": "whatsapp",
+            "user_phone": canonical_phone,
+            "sender": sender_label,
+            "content": clean_text,
+            "ai_paused": True,
+        },
+    )
+    return True
+
+
 async def process_incoming_message(
     user_phone: str,
     customer_name: str,
@@ -164,6 +225,7 @@ async def process_incoming_message(
     tenant_id_override: Optional[str] = None,
     agent_id_override: Optional[int] = None,
     attribution: Optional[dict] = None,
+    media_type: str = "",
 ) -> SupportDecision:
     if tenant_id_override and agent_id_override:
         agent_cfg = await get_agent_by_id(tenant_id_override, agent_id_override)
@@ -275,6 +337,73 @@ async def process_incoming_message(
             confidence_score=0.0,
         )
 
+    clean_media = (media_type or "").strip().lower()
+    if clean_media:
+        media_noun = _MEDIA_ACK_LABELS.get(clean_media, "tu archivo")
+        ack_text = (
+            f"Recibimos {media_noun} correctamente. "
+            "Un asesor de nuestro equipo lo revisará y te responderá en seguida."
+        )
+        # Re-check pause right before sending outbound
+        if await is_ai_paused(tenant_id, active_channel, user_phone):
+            print(
+                f"[AI ABORTED IN-FLIGHT]: tenant={tenant_id} channel={active_channel} "
+                f"user={user_phone} — human took control before media ack.",
+                flush=True,
+            )
+            return SupportDecision(
+                reply_text="[AI Aborted In-Flight - Human took control]",
+                intent="human_handoff",
+                escalate_to_human=True,
+                confidence_score=1.0,
+            )
+        agent_label = agent_cfg.get("agent_name", "Asistente")
+        ai_sender = f"Asistente: {agent_label} (human_handoff)"
+        await save_message(
+            tenant_id,
+            active_channel,
+            user_phone,
+            customer_name,
+            ai_sender,
+            ack_text,
+            "human_handoff",
+        )
+        tok_ctx = _active_outbound_agent.set(agent_cfg)
+        try:
+            await send_outbound_message(tenant_id, active_channel, user_phone, ack_text)
+        finally:
+            _active_outbound_agent.reset(tok_ctx)
+
+        await set_ai_paused(tenant_id, active_channel, user_phone, True)
+        human_phone = tenant_cfg.get("human_agent_phone") or ""
+        if human_phone:
+            alert = (
+                f"ADJUNTO RECIBIDO ({active_channel.upper()}) EN {tenant_cfg['company_name'].upper()}\n"
+                f"Usuario: {customer_name} ({user_phone})\n"
+                f"Contenido: {text}\n"
+                f"Revisa y responde desde tu panel en /inbox"
+            )
+            await send_outbound_message(tenant_id, "whatsapp", human_phone, alert)
+
+        await inbox_hub.publish(
+            tenant_id,
+            "inbox.message",
+            {
+                "channel": active_channel,
+                "user_phone": user_phone,
+                "customer_name": customer_name,
+                "sender": ai_sender,
+                "content": ack_text,
+                "ai_paused": True,
+            },
+        )
+        return SupportDecision(
+            reply_text=ack_text,
+            intent="human_handoff",
+            escalate_to_human=True,
+            confidence_score=1.0,
+        )
+
     deps = AgentDependencies(
         tenant_config=tenant_cfg,
         agent_config=agent_cfg,
@@ -285,6 +414,21 @@ async def process_incoming_message(
         attribution=attribution,
     )
     decision = await _run_agent_with_fallback(text, deps)
+
+    # In-flight race condition guard: if a human took control or replied while Gemini was generating,
+    # abort sending the AI response so the bot never talks over the human advisor.
+    if await is_ai_paused(tenant_id, active_channel, user_phone):
+        print(
+            f"[AI ABORTED IN-FLIGHT]: tenant={tenant_id} channel={active_channel} "
+            f"user={user_phone} — human took control while Gemini was responding.",
+            flush=True,
+        )
+        return SupportDecision(
+            reply_text="[AI Aborted In-Flight - Human took control]",
+            intent="human_handoff",
+            escalate_to_human=True,
+            confidence_score=1.0,
+        )
 
     agent_label = agent_cfg.get("agent_name", "Asistente")
     ai_sender = f"Asistente: {agent_label} ({decision.intent})"

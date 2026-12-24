@@ -13,32 +13,121 @@ def normalize_whatsapp_number(phone: str) -> str:
     return digits or clean
 
 
+def _extract_whatsapp_message_content(msg: dict) -> tuple[str, str]:
+    """Extracts displayable text and media_type ('', 'audio', 'image', 'document', 'video', 'location', 'sticker')."""
+    msg_type = str(msg.get("type") or "").strip().lower()
+
+    # Plain text (explicit or implicit)
+    text_body = str((msg.get("text") or {}).get("body") or "").strip()
+    if text_body and (not msg_type or msg_type == "text"):
+        return text_body, ""
+
+    # Interactive button / list replies -> treat as normal user text for AI
+    if msg_type == "interactive" or isinstance(msg.get("interactive"), dict):
+        inter = msg.get("interactive") or {}
+        btn_reply = inter.get("button_reply") or {}
+        list_reply = inter.get("list_reply") or {}
+        selected = (
+            str(btn_reply.get("title") or "").strip()
+            or str(list_reply.get("title") or "").strip()
+            or str(list_reply.get("description") or "").strip()
+            or str(btn_reply.get("id") or list_reply.get("id") or "").strip()
+        )
+        return selected, ""
+
+    # Legacy template quick-reply button -> treat as normal user text
+    if msg_type == "button" or isinstance(msg.get("button"), dict):
+        btn = msg.get("button") or {}
+        selected = str(btn.get("text") or btn.get("payload") or "").strip()
+        return selected, ""
+
+    if msg_type == "audio":
+        return "[Audio recibido]", "audio"
+
+    if msg_type == "image":
+        caption = str((msg.get("image") or {}).get("caption") or "").strip()
+        return (f"[Imagen recibida] {caption}" if caption else "[Imagen recibida]"), "image"
+
+    if msg_type == "document":
+        doc = msg.get("document") or {}
+        fname = str(doc.get("filename") or "").strip()[:120]
+        caption = str(doc.get("caption") or "").strip()
+        base = f"[Documento: {fname}]" if fname else "[Documento recibido]"
+        return (f"{base} {caption}" if caption else base), "document"
+
+    if msg_type == "video":
+        caption = str((msg.get("video") or {}).get("caption") or "").strip()
+        return (f"[Video recibido] {caption}" if caption else "[Video recibido]"), "video"
+
+    if msg_type == "location":
+        loc = msg.get("location") or {}
+        lat = loc.get("latitude")
+        lng = loc.get("longitude")
+        loc_name = str(loc.get("name") or loc.get("address") or "").strip()[:120]
+        coords = f"{lat}, {lng}" if (lat is not None and lng is not None) else "coordenadas"
+        base = f"[Ubicación: {coords}]"
+        return (f"{base} — {loc_name}" if loc_name else base), "location"
+
+    if msg_type == "sticker":
+        return "[Sticker recibido]", "sticker"
+
+    if text_body:
+        return text_body, ""
+    return "", ""
+
+
 def parse_meta_webhook(payload: dict) -> list[dict]:
-    """Normalizes incoming webhooks from WhatsApp, Messenger, Instagram DM, and Meta Lead Ads."""
+    """Normalizes incoming webhooks from WhatsApp (text, media, interactive, Coexistence echoes), Messenger, Instagram DM, and Meta Lead Ads."""
     events: list[dict] = []
     obj_type = payload.get("object", "")
 
     for entry in payload.get("entry", []):
         if obj_type == "whatsapp_business_account":
             for change in entry.get("changes", []):
-                val = change.get("value", {})
-                phone_id = val.get("metadata", {}).get("phone_number_id")
+                field = str(change.get("field") or "").strip()
+                val = change.get("value") or {}
+                phone_id = (val.get("metadata") or {}).get("phone_number_id")
+
+                # WhatsApp Coexistence echoes (messages sent by the business owner from the mobile app)
+                if field == "smb_message_echoes":
+                    echo_items = val.get("message_echoes") or val.get("messages") or []
+                    for echo in echo_items:
+                        echo_id = str(echo.get("id") or "").strip()
+                        customer_phone = str(echo.get("to") or "").strip()
+                        text, media_type = _extract_whatsapp_message_content(echo)
+                        if echo_id and customer_phone and text:
+                            events.append(
+                                {
+                                    "event_type": "whatsapp_echo",
+                                    "channel": "whatsapp",
+                                    "channel_account_id": str(phone_id or ""),
+                                    "message_id": echo_id,
+                                    "user_phone": customer_phone,
+                                    "text": text,
+                                    "media_type": media_type,
+                                }
+                            )
+                    continue
+
                 contacts = val.get("contacts") or []
                 first_contact = contacts[0] if contacts and isinstance(contacts[0], dict) else {}
                 profile = first_contact.get("profile") if isinstance(first_contact.get("profile"), dict) else {}
                 name = str(profile.get("name") or "Cliente WhatsApp")[:80]
                 for msg in val.get("messages", []):
-                    text = msg.get("text", {}).get("body", "").strip()
-                    if text:
+                    msg_id = str(msg.get("id") or "").strip()
+                    sender_from = str(msg.get("from") or "").strip()
+                    text, media_type = _extract_whatsapp_message_content(msg)
+                    if msg_id and sender_from and text:
                         events.append(
                             {
                                 "event_type": "chat_message",
                                 "channel": "whatsapp",
                                 "channel_account_id": str(phone_id or ""),
-                                "message_id": msg["id"],
-                                "sender_id": msg["from"],
+                                "message_id": msg_id,
+                                "sender_id": sender_from,
                                 "sender_name": name,
                                 "text": text,
+                                "media_type": media_type,
                             }
                         )
 
