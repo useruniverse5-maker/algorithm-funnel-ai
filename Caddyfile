@@ -17,14 +17,6 @@ panel.algorithmsoluciones.com {
         max_size 15MB
     }
 
-    @not_widget {
-        not path /widget.js /api/widget/chat
-    }
-
-    @static_assets {
-        path /static/*
-    }
-
     header {
         defer
         -Server
@@ -36,23 +28,90 @@ panel.algorithmsoluciones.com {
         Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=(), usb=()"
     }
 
-    header @static_assets {
-        defer
-        Cache-Control "public, max-age=86400, must-revalidate"
+    # --- Static Public Legal Pages (Zero Attack Surface: served directly by Caddy :ro) ---
+    @legal_privacidad {
+        method GET HEAD
+        path /privacidad
+    }
+    handle @legal_privacidad {
+        header Content-Security-Policy "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        header X-Frame-Options "DENY"
+        header X-Content-Type-Options "nosniff"
+        header Referrer-Policy "strict-origin-when-cross-origin"
+        header Cache-Control "public, max-age=3600"
+        rewrite * /privacidad.html
+        root * /srv/legal
+        file_server
     }
 
-    header @not_widget {
-        defer
-        X-Frame-Options "DENY"
-        Content-Security-Policy "default-src 'self'; connect-src 'self' wss: https://accounts.google.com; img-src 'self' https: data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; script-src 'self' 'unsafe-inline' https://accounts.google.com; form-action 'self' https://accounts.google.com https://checkout.stripe.com https://billing.stripe.com; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; upgrade-insecure-requests"
+    @legal_terminos {
+        method GET HEAD
+        path /terminos
+    }
+    handle @legal_terminos {
+        header Content-Security-Policy "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        header X-Frame-Options "DENY"
+        header X-Content-Type-Options "nosniff"
+        header Referrer-Policy "strict-origin-when-cross-origin"
+        header Cache-Control "public, max-age=3600"
+        rewrite * /terminos.html
+        root * /srv/legal
+        file_server
     }
 
-    # Dynamic/private/auth/API routes preserve upstream Cache-Control/Pragma/Expires/Vary
-    # emitted by FastAPI without caching or overriding headers at the edge proxy.
-    reverse_proxy api:8000 {
-        header_down -Server
-        header_down -X-Powered-By
-        header_down -Content-Security-Policy
-        header_down -X-Frame-Options
+    @legal_eliminacion {
+        method GET HEAD
+        path /eliminacion-de-datos
+    }
+    handle @legal_eliminacion {
+        header Content-Security-Policy "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        header X-Frame-Options "DENY"
+        header X-Content-Type-Options "nosniff"
+        header Referrer-Policy "strict-origin-when-cross-origin"
+        header Cache-Control "public, max-age=3600"
+        rewrite * /eliminacion-de-datos.html
+        root * /srv/legal
+        file_server
+    }
+
+    @legal_bad_method {
+        not method GET HEAD
+        path /privacidad /terminos /eliminacion-de-datos
+    }
+    handle @legal_bad_method {
+        header Allow "GET, HEAD"
+        header X-Frame-Options "DENY"
+        respond "Method Not Allowed" 405
+    }
+
+    # --- Application Backend (FastAPI) ---
+    handle {
+        @not_widget {
+            not path /widget.js /api/widget/chat
+        }
+
+        @static_assets {
+            path /static/*
+        }
+
+        header @static_assets {
+            defer
+            Cache-Control "public, max-age=86400, must-revalidate"
+        }
+
+        header @not_widget {
+            defer
+            X-Frame-Options "DENY"
+            Content-Security-Policy "default-src 'self'; connect-src 'self' wss: https://accounts.google.com; img-src 'self' https: data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; script-src 'self' 'unsafe-inline' https://accounts.google.com; form-action 'self' https://accounts.google.com https://checkout.stripe.com https://billing.stripe.com; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; upgrade-insecure-requests"
+        }
+
+        # Dynamic/private/auth/API routes preserve upstream Cache-Control/Pragma/Expires/Vary
+        # emitted by FastAPI without caching or overriding headers at the edge proxy.
+        reverse_proxy api:8000 {
+            header_down -Server
+            header_down -X-Powered-By
+            header_down -Content-Security-Policy
+            header_down -X-Frame-Options
+        }
     }
 }

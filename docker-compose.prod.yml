@@ -21,6 +21,7 @@ services:
       - "443:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./legal:/srv/legal:ro
       - /var/log/caddy:/var/log/caddy
       - caddy_data:/data
       - caddy_config:/config

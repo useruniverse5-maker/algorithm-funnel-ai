@@ -1232,6 +1232,22 @@ async def permission_denied_handler(request: Request, exc: PermissionDeniedError
 _WIDGET_PATHS = {"/widget.js", "/api/widget/chat"}
 _PUBLIC_CACHEABLE_PREFIXES = ("/static/",)
 _HEALTH_PATHS = {"/health", "/healthz"}
+_LEGAL_STATIC_PATHS = frozenset({"/privacidad", "/terminos", "/eliminacion-de-datos"})
+_LEGAL_CSP_HEADER = (
+    "default-src 'none'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "font-src 'self'; "
+    "base-uri 'none'; "
+    "form-action 'none'; "
+    "frame-ancestors 'none'"
+)
+_LEGAL_DIR = Path(__file__).resolve().parent.parent / "legal"
+_LEGAL_STATIC_HTML: dict[str, str] = {
+    "/privacidad": (_LEGAL_DIR / "privacidad.html").read_text(encoding="utf-8"),
+    "/terminos": (_LEGAL_DIR / "terminos.html").read_text(encoding="utf-8"),
+    "/eliminacion-de-datos": (_LEGAL_DIR / "eliminacion-de-datos.html").read_text(encoding="utf-8"),
+}
 _NO_STORE_HEADER = "no-store, no-cache, must-revalidate, private, max-age=0"
 
 
@@ -1258,6 +1274,7 @@ async def add_security_headers(request: Request, call_next):
     is_widget = path in _WIDGET_PATHS
     is_static = any(path.startswith(pfx) for pfx in _PUBLIC_CACHEABLE_PREFIXES)
     is_health = path in _HEALTH_PATHS
+    is_legal = path in _LEGAL_STATIC_PATHS
 
     # Strict CORS preflight for non-widget routes
     if not is_widget and request.method == "OPTIONS" and origin:
@@ -1296,6 +1313,18 @@ async def add_security_headers(request: Request, call_next):
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Credentials"] = "true"
         _append_vary(response.headers, "Origin")
+
+    if is_legal:
+        response.headers["Content-Security-Policy"] = _LEGAL_CSP_HEADER
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Cache-Control"] = "public, max-age=3600"
+        if IS_PRODUCTION:
+            response.headers["Strict-Transport-Security"] = (
+                "max-age=31536000; includeSubDomains; preload"
+            )
+        return response
 
     if is_static:
         response.headers.setdefault("Cache-Control", "public, max-age=86400, must-revalidate")
@@ -1391,40 +1420,17 @@ async def health_check():
 
 @app.get("/privacidad", response_class=HTMLResponse)
 async def privacy_policy_page():
-    wa_num = SALES_WHATSAPP_NUMBER or "525568910731"
-    return f"""
-    <!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Política de Privacidad — Algorithm Soluciones</title>{BRAND_HEAD_ASSETS}{THEME_INIT_SCRIPT}{SAAS_CSS}</head>
-    <body style="max-width:780px;margin:48px auto;padding:0 20px;">
-      <div class="card" style="padding:32px;">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;">
-          {brand_logo_html(28)}
-          <a href="/" style="font-size:12.5px;color:var(--muted);text-decoration:none;">← Volver al inicio</a>
-        </div>
-        <h1 style="margin:0 0 12px;font-size:26px;">Política de Privacidad — Algorithm Soluciones</h1>
-        <p style="color:var(--muted);line-height:1.65;">Tratamos los datos de autenticación y las integraciones conectadas por cada empresa exclusivamente para operar el servicio de CRM, inventario, órdenes y automatización comercial con aislamiento estricto por empresa. Todas las credenciales se almacenan cifradas con AES-256 y respaldo doblemente cifrado. Contacto oficial: <strong>{html.escape(SALES_CONTACT_EMAIL)}</strong> · WhatsApp <a href="https://wa.me/{wa_num}" target="_blank" rel="noopener" style="color:var(--brand);font-weight:700;">{html.escape(SALES_WHATSAPP_DISPLAY)}</a>.</p>
-      </div>
-    </body></html>
-    """
+    return HTMLResponse(content=_LEGAL_STATIC_HTML["/privacidad"])
 
 
 @app.get("/terminos", response_class=HTMLResponse)
 async def terms_of_service_page():
-    wa_num = SALES_WHATSAPP_NUMBER or "525568910731"
-    return f"""
-    <!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Condiciones del Servicio — Algorithm Soluciones</title>{BRAND_HEAD_ASSETS}{THEME_INIT_SCRIPT}{SAAS_CSS}</head>
-    <body style="max-width:780px;margin:48px auto;padding:0 20px;">
-      <div class="card" style="padding:32px;">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;">
-          {brand_logo_html(28)}
-          <a href="/" style="font-size:12.5px;color:var(--muted);text-decoration:none;">← Volver al inicio</a>
-        </div>
-        <h1 style="margin:0 0 12px;font-size:26px;">Condiciones del Servicio — Algorithm Soluciones</h1>
-        <p style="color:var(--muted);line-height:1.65;">Algorithm Growth OS es una plataforma SaaS B2B para gestión de prospectos, ventas, inventario y comunicaciones autorizadas por WhatsApp y canales digitales. Cada empresa titular es responsable del cumplimiento normativo aplicable a sus contactos. Contacto oficial: <strong>{html.escape(SALES_CONTACT_EMAIL)}</strong> · WhatsApp <a href="https://wa.me/{wa_num}" target="_blank" rel="noopener" style="color:var(--brand);font-weight:700;">{html.escape(SALES_WHATSAPP_DISPLAY)}</a>.</p>
-      </div>
-    </body></html>
-    """
+    return HTMLResponse(content=_LEGAL_STATIC_HTML["/terminos"])
+
+
+@app.get("/eliminacion-de-datos", response_class=HTMLResponse)
+async def data_deletion_page():
+    return HTMLResponse(content=_LEGAL_STATIC_HTML["/eliminacion-de-datos"])
 
 
 # --- Authentication: Local, Strong Passwords, Google OAuth 2.0 & Invites ---
@@ -1484,6 +1490,13 @@ async def login_page(
       <p style="margin:18px 0 0;font-size:13px;color:var(--muted);text-align:center;">
         ¿Aún no tienes cuenta? <a href="/signup" style="color:var(--brand);font-weight:700;text-decoration:none;">Registra tu empresa</a>
       </p>
+      <footer style="margin-top:20px;padding-top:14px;border-top:1px solid var(--border);display:flex;justify-content:center;flex-wrap:wrap;gap:10px 14px;font-size:11.5px;color:var(--muted);">
+        <a href="/privacidad" style="color:var(--muted);text-decoration:none;">Política de Privacidad</a>
+        <span aria-hidden="true">·</span>
+        <a href="/terminos" style="color:var(--muted);text-decoration:none;">Condiciones del Servicio</a>
+        <span aria-hidden="true">·</span>
+        <a href="/eliminacion-de-datos" style="color:var(--muted);text-decoration:none;">Eliminación de Datos</a>
+      </footer>
     """
     resp = HTMLResponse(content=render_auth_shell("Iniciar sesión", card_html))
     if logged_out == "1" and request.cookies.get(COOKIE_NAME):
