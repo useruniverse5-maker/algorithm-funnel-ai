@@ -82,7 +82,7 @@ panel.algorithmsoluciones.com {
         header X-Frame-Options "DENY"
         header X-Content-Type-Options "nosniff"
         header Referrer-Policy "strict-origin-when-cross-origin"
-        redir /eliminacion-de-datos 301
+        redir * /eliminacion-de-datos 301
     }
 
     @legal_bad_method {

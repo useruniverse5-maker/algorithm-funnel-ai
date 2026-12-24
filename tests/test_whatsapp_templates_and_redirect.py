@@ -419,5 +419,5 @@ def test_caddyfile_has_301_redirect_for_eliminacion_datos():
     caddy_text = (Path(__file__).resolve().parent.parent / "Caddyfile").read_text(encoding="utf-8")
     assert "@legal_eliminacion_alias" in caddy_text
     assert "path /eliminacion-datos" in caddy_text
-    assert "redir /eliminacion-de-datos 301" in caddy_text
+    assert "redir * /eliminacion-de-datos 301" in caddy_text
     assert "path /eliminacion-de-datos" in caddy_text
