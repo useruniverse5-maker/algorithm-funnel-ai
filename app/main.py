@@ -42,7 +42,14 @@ from app.billing import (
     is_stripe_checkout_ready,
     router as billing_router,
 )
-from app.channels import parse_meta_webhook
+from app.channels import (
+    WHATSAPP_TEMPLATE_CATEGORIES,
+    WHATSAPP_TEMPLATE_LANGUAGES,
+    create_whatsapp_template,
+    list_whatsapp_templates,
+    parse_meta_webhook,
+    sanitize_waba_id,
+)
 from app.config import (
     ALLOW_INSECURE_WEBHOOK,
     APP_BASE_URL,
@@ -4740,13 +4747,29 @@ async def agents_page(
             if is_cfg
             else ("Pendiente de conexión" if a["is_active"] else "Pausado")
         )
+        waba_val = str(a.get("waba_id") or "").strip()
+        waba_meta_txt = (
+            f" · WABA ID: {html.escape(waba_val or 'Sin configurar')}"
+            if a["channel"] == "whatsapp"
+            else ""
+        )
+        waba_edit_field = (
+            f"""
+                <div style="flex:1;min-width:220px;">
+                  <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">WhatsApp Business Account ID (WABA ID)</label>
+                  <input class="input" name="waba_id" value="{html.escape(waba_val, quote=True)}" placeholder="Ej. 109876543210987 (requerido para Plantillas)" maxlength="60" inputmode="numeric">
+                </div>
+            """
+            if a["channel"] == "whatsapp"
+            else ""
+        )
         cards += f"""
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
             <div style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;">
               <span class="badge" style="background:{ch_bg};color:{ch_fg};">{html.escape(ch_label)}</span>
               <strong style="font-size:15.5px;">{html.escape(a['agent_name'])}</strong>
-              <span style="font-size:12px;color:var(--muted);">({status_txt} · ID: {html.escape(a['channel_account_id'] or 'Sin configurar')})</span>
+              <span style="font-size:12px;color:var(--muted);">({status_txt} · ID: {html.escape(a['channel_account_id'] or 'Sin configurar')}{waba_meta_txt})</span>
               {tok_badge}
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -4768,6 +4791,7 @@ async def agents_page(
                   <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">{html.escape(id_lbl)}</label>
                   <input class="input" name="channel_account_id" value="{html.escape(a.get('channel_account_id') or '', quote=True)}" placeholder="{html.escape(id_lbl, quote=True)}" maxlength="60">
                 </div>
+                {waba_edit_field}
               </div>
               <div>
                 <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Token permanente de Meta / Página / IG (AES-256)</label>
@@ -4886,8 +4910,12 @@ async def agents_page(
               <input class="input" name="agent_name" placeholder="Ej. Asistente de Ventas WhatsApp" required maxlength="80">
             </div>
             <div style="flex:1;min-width:220px;">
-              <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">Identificador de línea WhatsApp Business *</label>
+              <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">Identificador de línea WhatsApp Business (Phone Number ID) *</label>
               <input class="input" name="channel_account_id" placeholder="Identificador numérico de tu línea oficial" required maxlength="60">
+            </div>
+            <div style="flex:1;min-width:220px;">
+              <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">WhatsApp Business Account ID (WABA ID)</label>
+              <input class="input" name="waba_id" placeholder="ID numérico de tu cuenta WABA (para Plantillas)" maxlength="60" inputmode="numeric">
             </div>
           </div>
           <div>
@@ -4922,6 +4950,7 @@ async def agents_page(
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
           <input class="input" id="createAgentAcctId" name="channel_account_id" placeholder="ID de cuenta o página" maxlength="60" style="flex:1;min-width:220px;">
+          <input class="input" id="createAgentWabaId" name="waba_id" placeholder="WABA ID (solo WhatsApp, opcional)" maxlength="60" inputmode="numeric" style="flex:1;min-width:200px;">
           <input class="input" id="createAgentToken" type="password" name="access_token" placeholder="Token de acceso (cifrado AES-256)" style="flex:1;min-width:220px;">
         </div>
         <textarea class="textarea" name="system_instructions" rows="3" required maxlength="2000" placeholder="Instrucciones comerciales, tono y reglas de atención..."></textarea>
@@ -4950,6 +4979,7 @@ async def agents_create(
     agent_name: str = Form(...),
     channel: str = Form(...),
     channel_account_id: str = Form(""),
+    waba_id: str = Form(""),
     access_token: str = Form(""),
     system_instructions: str = Form(...),
     tenant: dict = Depends(require_permission("agents.manage")),
@@ -4957,12 +4987,36 @@ async def agents_create(
     verify_same_origin(request)
     if not has_active_subscription(tenant):
         raise SubscriptionRequiredError(tenant, "conectar canales oficiales en vivo")
+    clean_waba = waba_id.strip()
+    if clean_waba and not sanitize_waba_id(clean_waba):
+        return RedirectResponse(
+            url="/agents?error=El+WABA+ID+debe+ser+numérico+(5+a+32+dígitos)",
+            status_code=303,
+        )
     existing = await list_tenant_agents(tenant["tenant_id"])
     plan_info = get_effective_plan_spec(tenant)
     if not is_superadmin_tenant(tenant) and len(existing) >= int(plan_info["max_agents"]):
         return RedirectResponse(url="/agents?error=Límite+de+canales+alcanzado+para+tu+plan", status_code=303)
     try:
-        await create_agent(tenant["tenant_id"], agent_name, channel, channel_account_id, access_token, system_instructions)
+        if clean_waba:
+            await create_agent(
+                tenant["tenant_id"],
+                agent_name,
+                channel,
+                channel_account_id,
+                access_token,
+                system_instructions,
+                waba_id=clean_waba,
+            )
+        else:
+            await create_agent(
+                tenant["tenant_id"],
+                agent_name,
+                channel,
+                channel_account_id,
+                access_token,
+                system_instructions,
+            )
     except asyncpg.UniqueViolationError:
         return RedirectResponse(
             url="/agents?error=Ese+Phone+Number+ID+o+cuenta+ya+está+asignado+a+otro+agente",
@@ -4981,6 +5035,7 @@ async def agents_create(
             "agent_name": agent_name.strip()[:80],
             "channel": channel.strip()[:40],
             "channel_account_id": channel_account_id.strip()[:60],
+            "waba_id": clean_waba[:60],
             "token_configured": bool(access_token.strip()),
         },
     )
@@ -4993,6 +5048,7 @@ async def agents_update(
     agent_id: int = Form(...),
     agent_name: str = Form(...),
     channel_account_id: str = Form(""),
+    waba_id: str | None = Form(None),
     access_token: str = Form(""),
     system_instructions: str = Form(...),
     tenant: dict = Depends(require_permission("agents.manage")),
@@ -5005,15 +5061,35 @@ async def agents_update(
             url="/agents?error=El+nombre+y+las+instrucciones+comerciales+son+obligatorios",
             status_code=303,
         )
+    clean_waba: str | None = None
+    if waba_id is not None:
+        stripped = waba_id.strip()
+        if stripped and not sanitize_waba_id(stripped):
+            return RedirectResponse(
+                url="/agents?error=El+WABA+ID+debe+ser+numérico+(5+a+32+dígitos)",
+                status_code=303,
+            )
+        clean_waba = stripped
     try:
-        updated = await update_agent(
-            tenant["tenant_id"],
-            agent_id,
-            agent_name,
-            channel_account_id,
-            system_instructions,
-            access_token,
-        )
+        if clean_waba is not None:
+            updated = await update_agent(
+                tenant["tenant_id"],
+                agent_id,
+                agent_name,
+                channel_account_id,
+                system_instructions,
+                access_token,
+                waba_id=clean_waba,
+            )
+        else:
+            updated = await update_agent(
+                tenant["tenant_id"],
+                agent_id,
+                agent_name,
+                channel_account_id,
+                system_instructions,
+                access_token,
+            )
     except asyncpg.UniqueViolationError:
         return RedirectResponse(
             url="/agents?error=Ese+Phone+Number+ID+o+cuenta+ya+está+asignado+a+otro+agente",
@@ -5033,6 +5109,7 @@ async def agents_update(
         after_data={
             "agent_name": agent_name.strip()[:80],
             "channel_account_id": channel_account_id.strip()[:60],
+            "waba_id": clean_waba[:60] if clean_waba is not None else None,
             "token_updated": bool(access_token.strip()),
         },
     )
@@ -5077,6 +5154,269 @@ async def agents_delete(
         _get_client_ip(request),
     )
     return RedirectResponse(url="/agents", status_code=303)
+
+
+def _select_whatsapp_agent(agents: list[dict], requested_agent_id: int = 0) -> tuple[list[dict], dict | None]:
+    wa_agents = [a for a in agents if a.get("channel") == "whatsapp"]
+    if not wa_agents:
+        return [], None
+    if requested_agent_id > 0:
+        for a in wa_agents:
+            if int(a.get("id") or 0) == requested_agent_id:
+                return wa_agents, a
+    for a in wa_agents:
+        if sanitize_waba_id(a.get("waba_id") or "") and str(a.get("access_token") or "").strip():
+            return wa_agents, a
+    return wa_agents, wa_agents[0]
+
+
+@app.get("/templates", response_class=HTMLResponse)
+async def templates_page(
+    agent_id: int = Query(0),
+    saved: str = "",
+    error: str = "",
+    tenant: dict = Depends(require_permission("agents.manage")),
+):
+    agents = await list_tenant_agents(tenant["tenant_id"])
+    wa_agents, selected = _select_whatsapp_agent(agents, agent_id)
+    is_active_sub = has_active_subscription(tenant)
+
+    selector_html = ""
+    if len(wa_agents) > 1 and selected:
+        opts = "".join(
+            f'<option value="{a["id"]}" {"selected" if a["id"] == selected["id"] else ""}>'
+            f'{html.escape(a["agent_name"])} (WABA: {html.escape(a.get("waba_id") or "Sin configurar")})</option>'
+            for a in wa_agents
+        )
+        selector_html = f"""
+        <form method="get" action="/templates" style="display:flex;gap:8px;align-items:center;margin:0;">
+          <select name="agent_id" class="select" onchange="this.form.submit()" style="min-width:240px;">{opts}</select>
+        </form>
+        """
+
+    selected_id = int(selected["id"]) if selected else 0
+    refresh_href = f"/templates?agent_id={selected_id}" if selected_id else "/templates"
+
+    waba_id = sanitize_waba_id((selected or {}).get("waba_id") or "")
+    token = str((selected or {}).get("access_token") or "").strip()
+
+    api_error = ""
+    templates_items: list[dict] = []
+    if selected and waba_id and token:
+        res = await list_whatsapp_templates(waba_id, token)
+        if res.get("ok"):
+            templates_items = res.get("items") or []
+        else:
+            api_error = str(res.get("detail") or "No se pudieron consultar las plantillas en Meta.")
+
+    status_styles = {
+        "APPROVED": ("var(--brand-soft)", "var(--brand)", "Aprobada"),
+        "PENDING": ("var(--warning-soft)", "var(--warning)", "En revisión"),
+        "REJECTED": ("var(--danger-soft)", "var(--danger)", "Rechazada"),
+        "PAUSED": ("var(--surface-2)", "var(--muted)", "Pausada"),
+        "DISABLED": ("var(--surface-2)", "var(--muted)", "Deshabilitada"),
+    }
+
+    if not selected:
+        content_html = """
+        <div class="card" style="text-align:center;padding:32px 20px;">
+          <strong style="font-size:16px;display:block;margin-bottom:6px;">Aún no tienes un canal de WhatsApp conectado</strong>
+          <p style="margin:0 auto 16px;max-width:520px;font-size:13.5px;color:var(--muted);">
+            Conecta tu canal oficial de WhatsApp Business en <strong>Canales y Asistentes</strong> e ingresa tu <strong>WABA ID</strong> y token de acceso para administrar tus plantillas de mensajes desde aquí.
+          </p>
+          <a href="/agents" class="btn btn-primary">Ir a Canales y Asistentes</a>
+        </div>
+        """
+    elif not waba_id or not token:
+        missing_parts = []
+        if not waba_id:
+            missing_parts.append("WABA ID (WhatsApp Business Account ID)")
+        if not token:
+            missing_parts.append("Token permanente de WhatsApp Cloud API")
+        missing_txt = " y ".join(missing_parts)
+        content_html = f"""
+        <div class="card" style="border-color:var(--warning-border, var(--border));">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
+            <div style="max-width:640px;">
+              <strong style="font-size:16px;display:block;margin-bottom:6px;">Falta configurar {html.escape(missing_txt)}</strong>
+              <p style="margin:0;font-size:13.5px;color:var(--muted);line-height:1.55;">
+                Para consultar y crear plantillas en Meta Graph API para el canal <strong>{html.escape(selected["agent_name"])}</strong>, edita este canal en <strong>Canales y Asistentes</strong> y guarda su <strong>WABA ID</strong> numérico y su token de acceso.
+              </p>
+            </div>
+            <a href="/agents" class="btn btn-primary">Configurar en Canales</a>
+          </div>
+        </div>
+        """
+    else:
+        cat_options = "".join(
+            f'<option value="{c}">{c}</option>' for c in WHATSAPP_TEMPLATE_CATEGORIES
+        )
+        lang_options = "".join(
+            f'<option value="{code}">{html.escape(lbl)} ({code})</option>'
+            for code, lbl in WHATSAPP_TEMPLATE_LANGUAGES
+        )
+        submit_attr = (
+            'data-paywall-lock="crear plantillas de WhatsApp en Meta"'
+            if not is_active_sub
+            else ""
+        )
+        rows_html = ""
+        for item in templates_items:
+            st = str(item.get("status") or "UNKNOWN").upper()
+            st_bg, st_fg, st_lbl = status_styles.get(st, ("var(--surface-2)", "var(--muted)", st))
+            body_preview = html.escape(item.get("body") or "Sin cuerpo de texto")
+            rows_html += f"""
+            <div class="card" style="padding:14px 16px;margin-bottom:10px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+                <div style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;">
+                  <strong style="font-size:14.5px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">{html.escape(item.get("name") or "")}</strong>
+                  <span class="badge" style="background:var(--surface-2);color:var(--text);">{html.escape(item.get("category") or "N/A")}</span>
+                  <span class="badge" style="background:var(--surface-2);color:var(--muted);">{html.escape(item.get("language") or "")}</span>
+                </div>
+                <span class="badge" style="background:{st_bg};color:{st_fg};">{html.escape(st_lbl)}</span>
+              </div>
+              <p style="margin:10px 0 0;font-size:13px;color:var(--muted);white-space:pre-wrap;line-height:1.5;">{body_preview}</p>
+            </div>
+            """
+
+        empty_list_html = (
+            '<div class="card" style="text-align:center;padding:28px 18px;color:var(--muted);font-size:13.5px;">'
+            "No se encontraron plantillas en esta cuenta WABA todavía. Crea tu primera plantilla arriba para enviarla a aprobación de Meta."
+            "</div>"
+        )
+
+        content_html = f"""
+        {_notice_box(api_error, "err")}
+        <div class="card" style="border-color:var(--brand-border);">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
+            <div>
+              <strong style="font-size:16px;">Crear nueva plantilla de mensaje</strong>
+              <div style="font-size:12.5px;color:var(--muted);">Se envía directamente a Meta Cloud API (WABA ID: <code>{html.escape(waba_id)}</code>) para revisión y aprobación.</div>
+            </div>
+            <span class="badge" style="background:var(--brand-soft);color:var(--brand);">{html.escape(selected["agent_name"])}</span>
+          </div>
+          <form method="post" action="/templates/create" style="display:flex;flex-direction:column;gap:12px;">
+            <input type="hidden" name="agent_id" value="{selected_id}">
+            <div style="display:flex;gap:10px;flex-wrap:wrap;">
+              <div style="flex:1.4;min-width:220px;">
+                <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">Nombre de la plantilla *</label>
+                <input class="input" name="name" placeholder="ej. confirmacion_cita" required maxlength="120" pattern="[a-z0-9_]+" title="Solo letras minúsculas, números y guiones bajos">
+              </div>
+              <div style="flex:1;min-width:180px;">
+                <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">Categoría *</label>
+                <select name="category" class="select" required>{cat_options}</select>
+              </div>
+              <div style="flex:1;min-width:180px;">
+                <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">Idioma *</label>
+                <select name="language" class="select" required>{lang_options}</select>
+              </div>
+            </div>
+            <div>
+              <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">Cuerpo del mensaje (BODY) *</label>
+              <textarea class="textarea" name="body_text" rows="3" required maxlength="1024" placeholder="Hola {{{{1}}}}, confirmamos tu cita con nuestro equipo el {{{{2}}}}. Responde si necesitas reprogramar."></textarea>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <button type="submit" class="btn btn-primary" {submit_attr}>{UI_ICONS["plus"]}<span>Crear plantilla en Meta</span></button>
+              <span style="font-size:12px;color:var(--muted);">Usa minúsculas y guiones bajos en el nombre (ej. <code>seguimiento_cotizacion</code>).</span>
+            </div>
+          </form>
+        </div>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;margin:18px 0 10px;flex-wrap:wrap;gap:8px;">
+          <strong style="font-size:15.5px;">Plantillas registradas en Meta ({len(templates_items)})</strong>
+          <a href="{html.escape(refresh_href, quote=True)}" class="btn btn-ghost" style="padding:6px 12px;font-size:12.5px;">{UI_ICONS["refresh"]}<span>Refrescar plantillas</span></a>
+        </div>
+        {rows_html or empty_list_html}
+        """
+
+    body = f"""
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:10px;">
+      <div>
+        <h1 style="margin:0;font-size:24px;">Plantillas WhatsApp</h1>
+        <div style="font-size:13px;color:var(--muted);">Consulta y crea plantillas oficiales de WhatsApp Business (Message Templates) conectadas con Meta Graph API.</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        {selector_html}
+        <a href="{html.escape(refresh_href, quote=True)}" class="btn btn-ghost">{UI_ICONS["refresh"]}<span>Refrescar</span></a>
+        <a href="/agents" class="btn btn-ghost">Configurar WABA ID</a>
+      </div>
+    </div>
+    {_notice_box(saved, "ok")}{_notice_box(error, "err")}
+    {content_html}
+    """
+    return _shell(tenant, "templates", "Plantillas WhatsApp", body)
+
+
+@app.post("/templates/create")
+async def templates_create(
+    request: Request,
+    agent_id: int = Form(0),
+    name: str = Form(...),
+    category: str = Form("UTILITY"),
+    language: str = Form("es_MX"),
+    body_text: str = Form(...),
+    tenant: dict = Depends(require_permission("agents.manage")),
+):
+    verify_same_origin(request)
+    if not has_active_subscription(tenant):
+        raise SubscriptionRequiredError(tenant, "crear plantillas de WhatsApp en Meta")
+
+    agents = await list_tenant_agents(tenant["tenant_id"])
+    _, selected = _select_whatsapp_agent(agents, agent_id)
+    if not selected:
+        return RedirectResponse(
+            url="/templates?error=No+tienes+un+canal+de+WhatsApp+configurado",
+            status_code=303,
+        )
+    waba_id = sanitize_waba_id(selected.get("waba_id") or "")
+    token = str(selected.get("access_token") or "").strip()
+    if not waba_id or not token:
+        return RedirectResponse(
+            url=f"/templates?agent_id={selected['id']}&error=Configura+el+WABA+ID+y+el+token+en+Canales+primero",
+            status_code=303,
+        )
+
+    res = await create_whatsapp_template(
+        waba_id=waba_id,
+        access_token=token,
+        name=name,
+        category=category,
+        language=language,
+        body_text=body_text,
+    )
+    if not res.get("ok"):
+        err_msg = quote(str(res.get("detail") or "Error al crear plantilla en Meta"), safe="")
+        return RedirectResponse(
+            url=f"/templates?agent_id={selected['id']}&error={err_msg}",
+            status_code=303,
+        )
+
+    await log_audit_event(
+        tenant["tenant_id"],
+        "whatsapp.template_created",
+        "user",
+        str(tenant["user_id"]),
+        tenant["user_email"],
+        "whatsapp_template",
+        str(res.get("id") or res.get("name") or ""),
+        _get_client_ip(request),
+        after_data={
+            "agent_id": selected["id"],
+            "waba_id": waba_id,
+            "name": res.get("name"),
+            "category": res.get("category"),
+            "language": res.get("language"),
+            "status": res.get("status"),
+        },
+    )
+    ok_msg = quote(
+        f"Plantilla '{res.get('name')}' enviada a Meta (estado: {res.get('status')}).",
+        safe="",
+    )
+    return RedirectResponse(
+        url=f"/templates?agent_id={selected['id']}&saved={ok_msg}",
+        status_code=303,
+    )
 
 
 # --- Knowledge Base (Lectura todos; edición Dueño/Admin) ---

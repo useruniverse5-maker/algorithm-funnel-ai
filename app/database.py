@@ -189,11 +189,13 @@ async def init_db() -> None:
                             agent_name TEXT NOT NULL,
                             channel TEXT NOT NULL,
                             channel_account_id TEXT NOT NULL DEFAULT '',
+                            waba_id TEXT NOT NULL DEFAULT '',
                             encrypted_token TEXT NOT NULL DEFAULT '',
                             system_instructions TEXT NOT NULL DEFAULT '',
                             is_active BOOLEAN NOT NULL DEFAULT TRUE,
                             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                         );
+                        ALTER TABLE agents ADD COLUMN IF NOT EXISTS waba_id TEXT NOT NULL DEFAULT '';
                         CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_channel_acct
                             ON agents (channel, channel_account_id)
                             WHERE channel_account_id <> '';
@@ -1420,19 +1422,22 @@ async def create_agent(
     channel_account_id: str,
     access_token: str,
     system_instructions: str,
+    waba_id: str = "",
 ) -> None:
     enc_tok = encrypt_secret(access_token)
+    clean_waba = str(waba_id or "").strip()[:60]
     async with _pool.acquire() as conn:
         await conn.execute(
             """
             INSERT INTO agents (
-                tenant_id, agent_name, channel, channel_account_id, encrypted_token, system_instructions
-            ) VALUES ($1, $2, $3, $4, $5, $6);
+                tenant_id, agent_name, channel, channel_account_id, waba_id, encrypted_token, system_instructions
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7);
             """,
             tenant_id,
             agent_name.strip()[:80],
             channel.strip()[:30],
             channel_account_id.strip()[:60],
+            clean_waba,
             enc_tok,
             system_instructions.strip()[:2000],
         )
@@ -1445,14 +1450,37 @@ async def update_agent(
     channel_account_id: str,
     system_instructions: str,
     access_token: str = "",
+    waba_id: Optional[str] = None,
 ) -> bool:
     clean_name = agent_name.strip()[:80]
     clean_acct = channel_account_id.strip()[:60]
     clean_instr = system_instructions.strip()[:2000]
     clean_token = (access_token or "").strip()
+    update_waba = waba_id is not None
+    clean_waba = str(waba_id or "").strip()[:60] if update_waba else ""
 
     async with _pool.acquire() as conn:
-        if clean_token:
+        if clean_token and update_waba:
+            enc_tok = encrypt_secret(clean_token)
+            res = await conn.execute(
+                """
+                UPDATE agents
+                SET agent_name = $3,
+                    channel_account_id = $4,
+                    system_instructions = $5,
+                    encrypted_token = $6,
+                    waba_id = $7
+                WHERE tenant_id = $1 AND id = $2;
+                """,
+                tenant_id,
+                agent_id,
+                clean_name,
+                clean_acct,
+                clean_instr,
+                enc_tok,
+                clean_waba,
+            )
+        elif clean_token:
             enc_tok = encrypt_secret(clean_token)
             res = await conn.execute(
                 """
@@ -1469,6 +1497,23 @@ async def update_agent(
                 clean_acct,
                 clean_instr,
                 enc_tok,
+            )
+        elif update_waba:
+            res = await conn.execute(
+                """
+                UPDATE agents
+                SET agent_name = $3,
+                    channel_account_id = $4,
+                    system_instructions = $5,
+                    waba_id = $6
+                WHERE tenant_id = $1 AND id = $2;
+                """,
+                tenant_id,
+                agent_id,
+                clean_name,
+                clean_acct,
+                clean_instr,
+                clean_waba,
             )
         else:
             res = await conn.execute(

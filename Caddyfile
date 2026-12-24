@@ -74,9 +74,20 @@ panel.algorithmsoluciones.com {
         file_server
     }
 
+    @legal_eliminacion_alias {
+        method GET HEAD
+        path /eliminacion-datos
+    }
+    handle @legal_eliminacion_alias {
+        header X-Frame-Options "DENY"
+        header X-Content-Type-Options "nosniff"
+        header Referrer-Policy "strict-origin-when-cross-origin"
+        redir /eliminacion-de-datos 301
+    }
+
     @legal_bad_method {
         not method GET HEAD
-        path /privacidad /terminos /eliminacion-de-datos
+        path /privacidad /terminos /eliminacion-de-datos /eliminacion-datos
     }
     handle @legal_bad_method {
         header Allow "GET, HEAD"

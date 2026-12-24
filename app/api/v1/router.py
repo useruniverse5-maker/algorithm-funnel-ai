@@ -140,6 +140,7 @@ class BillingPrefsPayload(BaseModel):
 class AgentUpdatePayload(BaseModel):
     agent_name: str = Field(..., min_length=1, max_length=80)
     channel_account_id: str = Field("", max_length=60)
+    waba_id: str | None = Field(None, max_length=60)
     system_instructions: str = Field(..., min_length=1, max_length=2000)
     access_token: str = Field("", max_length=1000)
 
@@ -947,6 +948,7 @@ async def api_agents(tenant: dict[str, Any] = Depends(require_api_permission("ag
             "agent_name": a.get("agent_name"),
             "channel": a.get("channel"),
             "channel_account_id": a.get("channel_account_id", ""),
+            "waba_id": a.get("waba_id", ""),
             "is_active": bool(a.get("is_active")),
             "has_token": bool(a.get("access_token")),
             "system_instructions": a.get("system_instructions", ""),
@@ -974,14 +976,25 @@ async def api_update_agent(
             status_code=400, detail="El nombre y las instrucciones comerciales son obligatorios."
         )
     try:
-        updated = await update_agent(
-            tenant["tenant_id"],
-            agent_id,
-            payload.agent_name,
-            payload.channel_account_id,
-            payload.system_instructions,
-            payload.access_token,
-        )
+        if "waba_id" in payload.model_fields_set and payload.waba_id is not None:
+            updated = await update_agent(
+                tenant["tenant_id"],
+                agent_id,
+                payload.agent_name,
+                payload.channel_account_id,
+                payload.system_instructions,
+                payload.access_token,
+                waba_id=payload.waba_id,
+            )
+        else:
+            updated = await update_agent(
+                tenant["tenant_id"],
+                agent_id,
+                payload.agent_name,
+                payload.channel_account_id,
+                payload.system_instructions,
+                payload.access_token,
+            )
     except asyncpg.UniqueViolationError:
         raise HTTPException(
             status_code=409,

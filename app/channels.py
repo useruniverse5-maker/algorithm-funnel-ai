@@ -1,7 +1,33 @@
+import re
 from typing import Any, Optional
 import httpx
 
 GRAPH_BASE = "https://graph.facebook.com/v26.0"
+
+WHATSAPP_TEMPLATE_CATEGORIES = ("UTILITY", "MARKETING", "AUTHENTICATION")
+WHATSAPP_TEMPLATE_LANGUAGES = (
+    ("es_MX", "Español (México)"),
+    ("es", "Español"),
+    ("es_ES", "Español (España)"),
+    ("en_US", "English (US)"),
+)
+
+
+def sanitize_waba_id(waba_id: str) -> str:
+    """Strictly validates WhatsApp Business Account ID as digits-only (prevents Graph API path traversal)."""
+    clean = str(waba_id or "").strip()
+    if re.fullmatch(r"\d{5,32}", clean):
+        return clean
+    return ""
+
+
+def normalize_template_name(name: str) -> str:
+    """Normalizes a WhatsApp template name to Meta's required lowercase alphanumeric + underscore format."""
+    raw = str(name or "").strip().lower()
+    raw = re.sub(r"[\s\-]+", "_", raw)
+    raw = re.sub(r"[^a-z0-9_]", "", raw)
+    raw = re.sub(r"_+", "_", raw).strip("_")[:512]
+    return raw if re.fullmatch(r"[a-z0-9_]{1,512}", raw) else ""
 
 
 def normalize_whatsapp_number(phone: str) -> str:
@@ -329,3 +355,196 @@ async def send_channel_reply(
         return err_info
 
     return {"ok": True, "status_code": res.status_code, "window_expired": False, "detail": "sent"}
+
+
+def _extract_template_body(components: Any) -> str:
+    if not isinstance(components, list):
+        return ""
+    for comp in components:
+        if isinstance(comp, dict) and str(comp.get("type") or "").upper() == "BODY":
+            return str(comp.get("text") or "").strip()
+    return ""
+
+
+async def list_whatsapp_templates(
+    waba_id: str,
+    access_token: str,
+    limit: int = 50,
+    client: Optional[httpx.AsyncClient] = None,
+) -> dict[str, Any]:
+    """Fetches WhatsApp Business message templates via Meta Graph API (whatsapp_business_management)."""
+    clean_waba = sanitize_waba_id(waba_id)
+    if not clean_waba:
+        return {
+            "ok": False,
+            "items": [],
+            "status_code": 400,
+            "detail": "WABA ID no configurado o inválido (debe contener solo dígitos).",
+        }
+    clean_token = str(access_token or "").strip()
+    if not clean_token:
+        return {
+            "ok": False,
+            "items": [],
+            "status_code": 400,
+            "detail": "Token de acceso de WhatsApp no configurado en este canal.",
+        }
+
+    url = f"{GRAPH_BASE}/{clean_waba}/message_templates"
+    headers = {"Authorization": f"Bearer {clean_token}"}
+    params = {
+        "fields": "id,name,status,category,language,components",
+        "limit": min(max(int(limit), 1), 100),
+    }
+
+    try:
+        if client is not None:
+            res = await client.get(url, headers=headers, params=params)
+        else:
+            async with httpx.AsyncClient(timeout=12.0) as http:
+                res = await http.get(url, headers=headers, params=params)
+    except Exception as exc:
+        print(f"[WHATSAPP TEMPLATES LIST NETWORK ERROR]: {exc}", flush=True)
+        return {"ok": False, "items": [], "status_code": 0, "detail": str(exc)}
+
+    if res.status_code >= 400:
+        err_info = _classify_meta_error(res.status_code, res.text)
+        print(f"[WHATSAPP TEMPLATES LIST ERROR {res.status_code}]: {err_info['detail']}", flush=True)
+        return {
+            "ok": False,
+            "items": [],
+            "status_code": res.status_code,
+            "detail": err_info["detail"],
+        }
+
+    try:
+        payload = res.json()
+    except Exception:
+        return {
+            "ok": False,
+            "items": [],
+            "status_code": res.status_code,
+            "detail": "Respuesta inesperada de Meta Graph API.",
+        }
+
+    raw_items = payload.get("data") or []
+    items = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        items.append(
+            {
+                "id": str(item.get("id") or ""),
+                "name": str(item.get("name") or ""),
+                "status": str(item.get("status") or "UNKNOWN").upper(),
+                "category": str(item.get("category") or "").upper(),
+                "language": str(item.get("language") or ""),
+                "body": _extract_template_body(item.get("components")),
+            }
+        )
+    return {"ok": True, "items": items, "status_code": res.status_code, "detail": "ok"}
+
+
+async def create_whatsapp_template(
+    waba_id: str,
+    access_token: str,
+    name: str,
+    category: str,
+    language: str,
+    body_text: str,
+    client: Optional[httpx.AsyncClient] = None,
+) -> dict[str, Any]:
+    """Creates a WhatsApp Business message template via Meta Graph API (whatsapp_business_management)."""
+    clean_waba = sanitize_waba_id(waba_id)
+    if not clean_waba:
+        return {
+            "ok": False,
+            "status_code": 400,
+            "detail": "WABA ID no configurado o inválido (debe contener solo dígitos).",
+        }
+    clean_token = str(access_token or "").strip()
+    if not clean_token:
+        return {
+            "ok": False,
+            "status_code": 400,
+            "detail": "Token de acceso de WhatsApp no configurado en este canal.",
+        }
+    clean_name = normalize_template_name(name)
+    if not clean_name:
+        return {
+            "ok": False,
+            "status_code": 400,
+            "detail": "Nombre de plantilla inválido. Usa solo letras minúsculas, números y guiones bajos.",
+        }
+    clean_cat = str(category or "").strip().upper()
+    if clean_cat not in WHATSAPP_TEMPLATE_CATEGORIES:
+        return {
+            "ok": False,
+            "status_code": 400,
+            "detail": "Categoría inválida. Debe ser UTILITY, MARKETING o AUTHENTICATION.",
+        }
+    clean_lang = str(language or "").strip()
+    if not re.fullmatch(r"[a-z]{2}(?:_[A-Z]{2})?", clean_lang):
+        return {
+            "ok": False,
+            "status_code": 400,
+            "detail": "Idioma inválido (ej. es_MX, es, es_ES o en_US).",
+        }
+    clean_body = str(body_text or "").strip()
+    if not clean_body or len(clean_body) > 1024:
+        return {
+            "ok": False,
+            "status_code": 400,
+            "detail": "El cuerpo de la plantilla es obligatorio y debe tener máximo 1024 caracteres.",
+        }
+
+    url = f"{GRAPH_BASE}/{clean_waba}/message_templates"
+    headers = {
+        "Authorization": f"Bearer {clean_token}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "name": clean_name,
+        "category": clean_cat,
+        "language": clean_lang,
+        "components": [
+            {
+                "type": "BODY",
+                "text": clean_body,
+            }
+        ],
+    }
+
+    try:
+        if client is not None:
+            res = await client.post(url, json=payload, headers=headers)
+        else:
+            async with httpx.AsyncClient(timeout=12.0) as http:
+                res = await http.post(url, json=payload, headers=headers)
+    except Exception as exc:
+        print(f"[WHATSAPP TEMPLATES CREATE NETWORK ERROR]: {exc}", flush=True)
+        return {"ok": False, "status_code": 0, "detail": str(exc)}
+
+    if res.status_code >= 400:
+        err_info = _classify_meta_error(res.status_code, res.text)
+        print(f"[WHATSAPP TEMPLATES CREATE ERROR {res.status_code}]: {err_info['detail']}", flush=True)
+        return {
+            "ok": False,
+            "status_code": res.status_code,
+            "detail": err_info["detail"],
+        }
+
+    try:
+        data = res.json()
+    except Exception:
+        data = {}
+    return {
+        "ok": True,
+        "status_code": res.status_code,
+        "id": str(data.get("id") or ""),
+        "name": clean_name,
+        "status": str(data.get("status") or "PENDING").upper(),
+        "category": str(data.get("category") or clean_cat).upper(),
+        "language": clean_lang,
+        "detail": "created",
+    }
