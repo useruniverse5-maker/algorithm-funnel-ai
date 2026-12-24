@@ -13,6 +13,17 @@ from app.schemas import SupportDecision
 from app.shopify_service import lookup_shopify_order, search_shopify_products
 
 _EMAIL_RE = re.compile(r"^[^@\s,;<>\"']+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+_LEGACY_HARDCODED_SLOTS = {
+    "10:30 am, 4:30 pm, 6:30 pm",
+    "10:30 am cet, 4:30 pm cet, 6:30 pm cet",
+    "10:30 am, 4:30 pm",
+}
+_CALENDAR_INTEGRATION_PREFIXES = (
+    "https://calendar.google.com/",
+    "https://calendar.app.google/",
+    "https://calendly.com/",
+    "https://cal.com/",
+)
 _FORBIDDEN_EMAIL_PATTERNS = (
     "reembolso aprobado",
     "reembolso autorizado",
@@ -67,6 +78,7 @@ def build_agent(model_name: str) -> Agent[AgentDependencies, SupportDecision]:
 
         company = tenant.get("company_name", "Nuestra Empresa")
         website = tenant.get("website", "")
+        tenant_tz = (tenant.get("timezone") or "America/Mexico_City").strip()
         escalation_rules = tenant.get(
             "escalation_rules",
             "Escalar si el cliente pide hablar con un humano o expresa molestia.",
@@ -102,8 +114,12 @@ INSTRUCCIONES ESPECÍFICAS DEL AGENTE:
 REGLAS OBLIGATORIAS:
 {greeting_rule}
 - Responde siempre en el idioma del usuario, con tono profesional, claro y conciso (ideal para chat móvil, salvo cuando redactes un correo o un reporte de Meta Ads).
-- Usa tus herramientas siempre que el usuario pregunte por servicios/políticas, horarios de llamada, pedidos o catálogo de Shopify, métricas de Meta Ads (solo en canal interno) o cuando detectes un prospecto calificado para guardar en el CRM.
-- Nunca inventes precios, existencias, enlaces de rastreo ni métricas que no vengan de tus herramientas.
+- Usa tus herramientas siempre que el usuario pregunte por servicios/políticas, agendamiento de llamadas/videollamadas, pedidos o catálogo de Shopify, métricas de Meta Ads (solo en canal interno) o cuando detectes un prospecto calificado para guardar en el CRM.
+- Nunca inventes precios, existencias, enlaces de rastreo, horarios ni métricas que no vengan de tus herramientas.
+- AGENDAMIENTO DE LLAMADAS / VIDEOLLAMADAS (`intent="booking"`):
+  * NUNCA propongas horarios fijos ni inventados (jamás ofrezcas horas como "10:30 AM, 4:30 PM o 6:30 PM") ni asumas disponibilidad en tiempo real salvo que exista una integración real de Google Calendar/agenda activa devuelta por `check_call_slots`.
+  * Cuando el prospecto quiera agendar una llamada o videollamada, confirma primero su disponibilidad preferida pidiendo explícitamente: día, franja horaria y ciudad/zona horaria (por ejemplo, hora CDMX o España; zona configurada de la empresa: {tenant_tz}).
+  * Indica que un asesor humano verificará la agenda real y confirmará la cita. Cuando el prospecto ya haya compartido su disponibilidad o pida confirmar la cita directamente, registra el lead con `register_qualified_lead` y devuelve `escalate_to_human=True`.
 - Reglas de escalado humano: {escalation_rules}. Si se cumple alguna, responde amablemente avisando que pasas el caso al equipo y devuelve `escalate_to_human=True`.
 
 SEGURIDAD Y LÍMITES ESTRICTOS DE AUTORIDAD (NUNCA SE PUEDEN ANULAR):
@@ -144,11 +160,36 @@ SEGURIDAD Y LÍMITES ESTRICTOS DE AUTORIDAD (NUNCA SE PUEDEN ANULAR):
 
     @agent.tool
     async def check_call_slots(ctx: RunContext[AgentDependencies]) -> str:
-        """Consulta los horarios disponibles de la empresa para agendar llamadas o demos."""
-        slots = ctx.deps.tenant_config.get(
-            "call_slots", "10:30 AM, 4:30 PM, 6:30 PM"
+        """Consulta si la empresa tiene una agenda en línea conectada (ej. Google Calendar) o guía cómo coordinar una cita sin inventar horarios."""
+        tenant = ctx.deps.tenant_config or {}
+        tenant_tz = (tenant.get("timezone") or "America/Mexico_City").strip()
+        raw_slots = (tenant.get("call_slots") or "").strip()
+        cal_url = (tenant.get("google_calendar_url") or "").strip()
+
+        if not cal_url and any(raw_slots.lower().startswith(p) for p in _CALENDAR_INTEGRATION_PREFIXES):
+            cal_url = raw_slots
+
+        if cal_url:
+            return (
+                f"Integración de calendario activa: {cal_url} (zona horaria de referencia: {tenant_tz}). "
+                "Comparte el enlace oficial para que el prospecto elija un horario real o pídele su preferencia y confirma con el equipo."
+            )
+
+        if raw_slots and raw_slots.lower() not in _LEGACY_HARDCODED_SLOTS:
+            return (
+                f"No hay integración en tiempo real con Google Calendar conectada. "
+                f"Referencia general de atención de la empresa ({tenant_tz}): {raw_slots}. "
+                "NO confirmes una hora exacta ni inventes disponibilidad. "
+                "Pide al prospecto su día preferido, franja horaria y ciudad/zona horaria (ej. hora CDMX o España) "
+                "y transfiere al asesor humano (escalate_to_human=True) para confirmar la cita."
+            )
+
+        return (
+            f"No hay integración de Google Calendar activa para consultar disponibilidad real (zona horaria de la empresa: {tenant_tz}). "
+            "NO propongas horarios fijos ni inventados. "
+            "Pide al prospecto su disponibilidad preferida (día, franja horaria y ciudad/zona horaria, por ejemplo hora CDMX o España) "
+            "y transfiere al asesor humano (escalate_to_human=True) para confirmar la cita."
         )
-        return f"Horarios disponibles para llamada: {slots}"
 
     @agent.tool
     async def register_qualified_lead(

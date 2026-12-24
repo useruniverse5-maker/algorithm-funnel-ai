@@ -57,6 +57,8 @@ from app.config import (
     SALES_CONTACT_EMAIL,
     SALES_WHATSAPP_DISPLAY,
     SALES_WHATSAPP_NUMBER,
+    SPECIALIST_WHATSAPP_DISPLAY,
+    SPECIALIST_WHATSAPP_NUMBER,
     VERIFY_TOKEN,
 )
 from app.core.audit import log_audit_event, log_security_event
@@ -142,6 +144,7 @@ from app.database import (
     toggle_funnel,
     update_agent,
     update_company_logo,
+    update_knowledge_doc,
     update_tenant_billing_and_region,
     update_tenant_email_branding,
     update_tenant_settings,
@@ -336,14 +339,44 @@ INBOX_JS = """
         btn.dataset.bound = "1";
         btn.addEventListener("click", function() { setMobileCtxOpen(true); });
       });
-      (root || document).querySelectorAll("[data-focus-reply]").forEach(function(btn) {
+      (root || document).querySelectorAll("[data-ai-toggle]").forEach(function(btn) {
         if (btn.dataset.bound) return;
         btn.dataset.bound = "1";
         btn.addEventListener("click", function() {
-          setMobileCtxOpen(false);
-          if (isMobileViewport()) setMobileView("chat");
-          var inp = document.querySelector(".thread-pane.active input[name='reply_text']");
-          if (inp) inp.focus();
+          var action = btn.getAttribute("data-ai-toggle") || "takeover";
+          var ch = btn.getAttribute("data-channel") || "whatsapp";
+          var phone = btn.getAttribute("data-phone") || "";
+          if (!phone) return;
+          var nextPaused = action !== "resume";
+          var endpoint = action === "resume" ? "/api/v1/inbox/resume" : "/api/v1/inbox/takeover";
+          btn.disabled = true;
+          fetch(endpoint, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ channel: ch, user_phone: phone })
+          })
+            .then(function(r) {
+              if (r.status === 402) {
+                var pwBd = document.getElementById("paywallModalBackdrop");
+                if (pwBd) pwBd.classList.add("open");
+                return Promise.reject("paywall");
+              }
+              return r.ok ? r.json() : Promise.reject("err");
+            })
+            .then(function() {
+              syncConversationControlUi(ch, phone, nextPaused);
+              if (nextPaused) {
+                setMobileCtxOpen(false);
+                if (isMobileViewport()) setMobileView("chat");
+                var inp = document.querySelector(".thread-pane.active input[name='reply_text']");
+                if (inp) inp.focus();
+              }
+              scheduleSync(80);
+            })
+            .catch(function() {
+              btn.disabled = false;
+            });
         });
       });
       (root || document).querySelectorAll("form[action='/inbox/simulate'], form[action='/inbox/reply']").forEach(function(f) {
@@ -456,12 +489,48 @@ INBOX_JS = """
         ? '<span class="badge" style="background:var(--danger-soft);color:var(--danger);">Control humano</span>'
         : '<span class="badge" style="background:var(--brand-soft);color:var(--brand);">Asistente activo</span>';
       var btn = paused
-        ? '<form method="post" action="/inbox/resume" style="display:inline;margin:0;">' +
-          '<input type="hidden" name="channel" value="' + esc(ch) + '">' +
-          '<input type="hidden" name="user_phone" value="' + esc(phone) + '">' +
-          '<button type="submit" class="btn btn-primary" style="padding:5px 11px;min-height:32px;font-size:12px;">Devolver control</button></form>'
-        : "";
+        ? '<button type="button" data-ai-toggle="resume" data-channel="' + esc(ch) + '" data-phone="' + esc(phone) + '" class="btn btn-primary" style="padding:5px 11px;min-height:32px;font-size:12px;">Devolver control a IA</button>'
+        : '<button type="button" data-ai-toggle="takeover" data-channel="' + esc(ch) + '" data-phone="' + esc(phone) + '" class="btn btn-ghost" style="padding:5px 11px;min-height:32px;font-size:12px;">Tomar control humano</button>';
       return badge + btn;
+    }
+
+    function renderCtxControlHtml(ch, phone, paused) {
+      if (paused) {
+        return '<div style="margin-bottom:6px;"><span class="badge" style="background:var(--danger-soft);color:var(--danger);">Control humano activo</span></div>' +
+          '<button type="button" data-ai-toggle="resume" data-channel="' + esc(ch) + '" data-phone="' + esc(phone) + '" class="btn btn-primary" style="width:100%;font-size:12px;">Devolver control a IA</button>';
+      }
+      return '<button type="button" data-ai-toggle="takeover" data-channel="' + esc(ch) + '" data-phone="' + esc(phone) + '" class="btn btn-ghost" style="width:100%;font-size:12px;">Tomar control humano</button>';
+    }
+
+    function syncConversationControlUi(ch, phone, paused) {
+      var key = convKey(ch, phone);
+      var escKey = CSS.escape(key);
+      var pane = document.querySelector('.thread-pane[data-key="' + escKey + '"]');
+      if (pane) {
+        var statusWrap = pane.querySelector(".thread-status-wrap");
+        if (statusWrap) {
+          statusWrap.innerHTML = renderStatusControls(ch, phone, paused);
+          statusWrap.setAttribute("data-paused", String(!!paused));
+          bindRowEvents(statusWrap);
+        }
+      }
+      var ctx = document.querySelector('.ctx-pane[data-key="' + escKey + '"]');
+      if (ctx) {
+        var ctxCtrl = ctx.querySelector(".ctx-control-wrap");
+        if (ctxCtrl) {
+          ctxCtrl.innerHTML = renderCtxControlHtml(ch, phone, paused);
+          ctxCtrl.setAttribute("data-paused", String(!!paused));
+          bindRowEvents(ctxCtrl);
+        }
+      }
+      var row = document.querySelector('.conv-row[data-key="' + escKey + '"]');
+      if (row) {
+        var dot = row.querySelector(".status-dot");
+        if (dot) {
+          dot.classList.toggle("paused", !!paused);
+          dot.classList.toggle("ok", !paused);
+        }
+      }
     }
 
     function renderAttributionHtml(l) {
@@ -589,7 +658,7 @@ INBOX_JS = """
                 '<button type="button" class="mobile-thread-btn" data-mobile-ctx="1">Info / CRM</button>' +
               '</div>' +
               '<div class="thread-head-actions">' +
-                '<div class="thread-status-wrap" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' + renderStatusControls(ch, phone, paused) + '</div>' +
+                '<div class="thread-status-wrap" data-paused="' + String(paused) + '" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' + renderStatusControls(ch, phone, paused) + '</div>' +
               '</div>' +
             '</div>' +
             '<div class="thread-msgs">' + renderBubblesHtml(msgs) + '</div>' +
@@ -637,12 +706,17 @@ INBOX_JS = """
               '<div style="font-weight:700;font-size:14px;">' + esc(cname) + '</div>' +
               '<div style="color:var(--muted);margin-top:2px;">' + esc(phone) + '</div>' +
               '<div style="margin-top:8px;"><span class="badge" style="background:' + badgeInfo[1] + ';color:' + badgeInfo[2] + ';">' + esc(badgeInfo[0]) + '</span></div>' +
-              '<div style="margin-top:10px;"><button type="button" data-focus-reply="1" class="btn btn-ghost" style="width:100%;font-size:12px;">Tomar control humano</button></div>' +
+              '<div class="ctx-control-wrap" data-paused="' + String(paused) + '" style="margin-top:10px;">' + renderCtxControlHtml(ch, phone, paused) + '</div>' +
             '</div>' +
             '<div class="ctx-box"><div class="ctx-title">CRM · Leads de este contacto</div><div class="ctx-contact-leads">' + contactLeads + '</div></div>' +
             '<div class="ctx-box"><div class="ctx-title">Últimos leads globales</div><div class="ctx-global-leads">' + recentGlobalHtml + '</div></div>';
           ctxCol.appendChild(ctx);
         } else {
+          var ctxCtrlEl = ctx.querySelector(".ctx-control-wrap");
+          if (ctxCtrlEl && ctxCtrlEl.getAttribute("data-paused") !== String(paused)) {
+            ctxCtrlEl.innerHTML = renderCtxControlHtml(ch, phone, paused);
+            ctxCtrlEl.setAttribute("data-paused", String(paused));
+          }
           var cLeadsEl = ctx.querySelector(".ctx-contact-leads");
           if (cLeadsEl) cLeadsEl.innerHTML = contactLeads;
           var gLeadsEl = ctx.querySelector(".ctx-global-leads");
@@ -3310,12 +3384,14 @@ async def omnichannel_inbox(tenant: dict = Depends(require_permission("inbox.ope
             if paused
             else '<span class="badge" style="background:var(--brand-soft);color:var(--brand);">Asistente activo</span>'
         )
-        resume_btn = (
-            f'<form method="post" action="/inbox/resume" style="display:inline;margin:0;">'
-            f'<input type="hidden" name="channel" value="{html.escape(ch)}"><input type="hidden" name="user_phone" value="{html.escape(phone)}">'
-            f'<button type="submit" class="btn btn-primary" style="padding:5px 11px;min-height:32px;font-size:12px;">Devolver control</button></form>'
+        header_ctrl_btn = (
+            f'<button type="button" data-ai-toggle="resume" data-channel="{html.escape(ch, quote=True)}" '
+            f'data-phone="{html.escape(phone, quote=True)}" class="btn btn-primary" '
+            f'style="padding:5px 11px;min-height:32px;font-size:12px;">Devolver control a IA</button>'
             if paused
-            else ""
+            else f'<button type="button" data-ai-toggle="takeover" data-channel="{html.escape(ch, quote=True)}" '
+            f'data-phone="{html.escape(phone, quote=True)}" class="btn btn-ghost" '
+            f'style="padding:5px 11px;min-height:32px;font-size:12px;">Tomar control humano</button>'
         )
 
         threads_html += f"""
@@ -3331,7 +3407,7 @@ async def omnichannel_inbox(tenant: dict = Depends(require_permission("inbox.ope
               <button type="button" class="mobile-thread-btn" data-mobile-ctx="1">{UI_ICONS["info"]}<span>Info / CRM</span></button>
             </div>
             <div class="thread-head-actions">
-              <div class="thread-status-wrap" data-paused="{'true' if paused else 'false'}" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">{status_badge}{resume_btn}</div>
+              <div class="thread-status-wrap" data-paused="{'true' if paused else 'false'}" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">{status_badge}{header_ctrl_btn}</div>
             </div>
           </div>
           <div class="thread-msgs" data-msg-count="{len(msgs)}">{bubbles or "<div style='color:var(--muted);font-size:13px;'>Sin mensajes todavía.</div>"}</div>
@@ -3348,6 +3424,15 @@ async def omnichannel_inbox(tenant: dict = Depends(require_permission("inbox.ope
             for l in leads_by_phone.get(phone, [])
         ) or "<div style='color:var(--muted);'>Sin ficha calificada aún.</div>"
 
+        ctx_ctrl_html = (
+            f'<div style="margin-bottom:6px;"><span class="badge" style="background:var(--danger-soft);color:var(--danger);">Control humano activo</span></div>'
+            f'<button type="button" data-ai-toggle="resume" data-channel="{html.escape(ch, quote=True)}" '
+            f'data-phone="{html.escape(phone, quote=True)}" class="btn btn-primary" style="width:100%;font-size:12px;">Devolver control a IA</button>'
+            if paused
+            else f'<button type="button" data-ai-toggle="takeover" data-channel="{html.escape(ch, quote=True)}" '
+            f'data-phone="{html.escape(phone, quote=True)}" class="btn btn-ghost" style="width:100%;font-size:12px;">Tomar control humano</button>'
+        )
+
         ctxs_html += f"""
         <div class="ctx-pane{active_cls}" data-idx="{idx}" data-key="{conv_key}">
           <div class="ctx-box">
@@ -3355,7 +3440,7 @@ async def omnichannel_inbox(tenant: dict = Depends(require_permission("inbox.ope
             <div style="font-weight:700;font-size:14px;">{html.escape(cname)}</div>
             <div style="color:var(--muted);margin-top:2px;">{html.escape(phone)}</div>
             <div style="margin-top:8px;"><span class="badge" style="background:{ch_bg};color:{ch_fg};">{html.escape(ch_label)}</span></div>
-            <div style="margin-top:10px;"><button type="button" data-focus-reply="1" class="btn btn-ghost" style="width:100%;font-size:12px;">Tomar control humano</button></div>
+            <div class="ctx-control-wrap" data-paused="{'true' if paused else 'false'}" style="margin-top:10px;">{ctx_ctrl_html}</div>
           </div>
           <div class="ctx-box"><div class="ctx-title">CRM · Leads de este contacto</div><div class="ctx-contact-leads">{lead_items}</div></div>
           <div class="ctx-box"><div class="ctx-title">Últimos leads globales</div><div class="ctx-global-leads">{recent_leads_global}</div></div>
@@ -4387,7 +4472,9 @@ async def crm_pipeline_page(tenant: dict = Depends(require_permission("inbox.ope
 # --- Automated Sales Funnels (Dueño y Admin Empleado) ---
 @app.get("/funnels", response_class=HTMLResponse)
 async def funnels_page(
-    saved: str = Query(""), tenant: dict = Depends(require_permission("funnels.manage"))
+    saved: str = Query(""),
+    error: str = Query(""),
+    tenant: dict = Depends(require_permission("funnels.manage")),
 ):
     tenant_id = tenant["tenant_id"]
     funnels = await list_funnels(tenant_id)
@@ -4436,7 +4523,7 @@ async def funnels_page(
     body = f"""
     <h1 style="margin:0 0 6px;font-size:24px;">Embudos comerciales automatizados</h1>
     <p style="color:var(--muted);font-size:13.5px;margin-top:0;margin-bottom:20px;">Meta Lead Ads, Google Ads, formularios web y Shopify con seguimiento en WhatsApp, correo corporativo y SMS.</p>
-    {_notice_box(saved, "ok")}
+    {_notice_box(saved, "ok")}{_notice_box(error, "err")}
 
     <div class="card">
       <h3 style="margin-top:0;font-size:16px;display:flex;align-items:center;gap:8px;">{UI_ICONS["play"]}<span>Simular entrada de prospecto</span></h3>
@@ -4552,8 +4639,27 @@ async def funnels_test_trigger(
     verify_same_origin(request)
     if not has_active_subscription(tenant):
         raise SubscriptionRequiredError(tenant, "disparar Embudos Automatizados")
-    await save_lead(tenant["tenant_id"], trigger_event, prospect_phone or prospect_email or "demo", prospect_name, trigger_event, context_data)
-    await enqueue_funnel_runs_for_trigger(tenant["tenant_id"], trigger_event, prospect_name, prospect_phone, prospect_email, context_data)
+    run_ids = await enqueue_funnel_runs_for_trigger(
+        tenant["tenant_id"],
+        trigger_event,
+        prospect_name,
+        prospect_phone,
+        prospect_email,
+        context_data,
+    )
+    if not run_ids:
+        return RedirectResponse(
+            url=f"/funnels?error={quote('No hay ningún embudo activo configurado para esta fuente. Crea uno primero.')}",
+            status_code=303,
+        )
+    await save_lead(
+        tenant["tenant_id"],
+        trigger_event,
+        prospect_phone or prospect_email or "demo",
+        prospect_name,
+        trigger_event,
+        context_data,
+    )
     return RedirectResponse(url="/funnels?saved=Embudo+disparado", status_code=303)
 
 
@@ -4699,7 +4805,11 @@ async def agents_page(
         if wa_connected
         else '<span class="badge" style="background:var(--warning-soft);color:var(--warning);">Sin conectar</span>'
     )
-    wa_help_url = build_sales_whatsapp_url(tenant, "Conexión guiada de WhatsApp Business")
+    wa_help_url = build_sales_whatsapp_url(
+        tenant,
+        "Conexión guiada de WhatsApp Business",
+        wa_number=SPECIALIST_WHATSAPP_NUMBER,
+    )
     wa_connect_btn = (
         f'<button type="button" id="toggleWaConnectBtn" class="btn btn-primary" style="min-height:42px;padding:0 18px;">{UI_ICONS["plus"]}<span>Conectar WhatsApp</span></button>'
         if is_active_sub
@@ -4729,7 +4839,7 @@ async def agents_page(
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           {wa_connect_btn}
-          <a href="{html.escape(wa_help_url, quote=True)}" target="_blank" rel="noopener" class="btn btn-ghost" style="min-height:42px;">Conectar con especialista ({html.escape(SALES_WHATSAPP_DISPLAY)})</a>
+          <a href="{html.escape(wa_help_url, quote=True)}" target="_blank" rel="noopener" class="btn btn-ghost" style="min-height:42px;">Conectar con especialista ({html.escape(SPECIALIST_WHATSAPP_DISPLAY)})</a>
         </div>
       </div>
 
@@ -4937,7 +5047,11 @@ async def agents_delete(
 
 # --- Knowledge Base (Lectura todos; edición Dueño/Admin) ---
 @app.get("/knowledge", response_class=HTMLResponse)
-async def knowledge_page(tenant: dict = Depends(require_current_tenant)):
+async def knowledge_page(
+    saved: str = Query(""),
+    error: str = Query(""),
+    tenant: dict = Depends(require_current_tenant),
+):
     can_edit = has_permission(tenant["user_role"], "knowledge.edit")
     docs = await get_knowledge_docs(tenant["tenant_id"])
 
@@ -4958,22 +5072,160 @@ async def knowledge_page(tenant: dict = Depends(require_current_tenant)):
 
     docs_html = ""
     for d in docs:
-        del_btn = (
-            f'<form method="post" action="/knowledge/delete" style="margin:0;"><input type="hidden" name="doc_id" value="{d["id"]}"><button type="submit" class="btn btn-danger">Borrar</button></form>'
+        doc_id = d["id"]
+        actions_html = (
+            f"""
+            <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0;">
+              <button type="button" class="btn btn-primary" data-edit-doc="{doc_id}" style="padding:6px 12px;font-size:12px;">{UI_ICONS["edit"]}<span>Editar</span></button>
+              <form method="post" action="/knowledge/delete" style="margin:0;"><input type="hidden" name="doc_id" value="{doc_id}"><button type="submit" class="btn btn-danger">Borrar</button></form>
+            </div>
+            """
+            if can_edit
+            else ""
+        )
+        edit_box_html = (
+            f"""
+            <div id="editDocBox-{doc_id}" style="display:none;margin-top:14px;padding-top:14px;border-top:1px solid var(--border);">
+              <form method="post" action="/knowledge/update" class="kb-edit-form" data-doc-id="{doc_id}" style="display:flex;flex-direction:column;gap:10px;">
+                <input type="hidden" name="doc_id" value="{doc_id}">
+                <div>
+                  <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Título del documento</label>
+                  <input class="input" name="title" value="{html.escape(d['title'], quote=True)}" required maxlength="120">
+                </div>
+                <div>
+                  <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Contenido consultado por la IA</label>
+                  <textarea class="textarea" name="content" rows="4" required maxlength="4000">{html.escape(d['content'])}</textarea>
+                </div>
+                <div class="kb-edit-fb" style="font-size:12px;min-height:16px;"></div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button type="submit" class="btn btn-primary">Guardar cambios</button>
+                  <button type="button" class="btn btn-ghost" data-cancel-doc="{doc_id}">Cancelar</button>
+                </div>
+              </form>
+            </div>
+            """
             if can_edit
             else ""
         )
         docs_html += f"""
-        <div class="card" style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;">
-          <div><strong style="color:var(--brand);font-size:15px;">{html.escape(d['title'])}</strong><p style="margin:6px 0 0;font-size:13px;color:var(--muted);">{html.escape(d['content'])}</p></div>
-          {del_btn}
+        <div class="card" id="kbCard-{doc_id}">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
+            <div style="flex:1;min-width:220px;">
+              <strong class="kb-doc-title" style="color:var(--brand);font-size:15px;">{html.escape(d['title'])}</strong>
+              <p class="kb-doc-content" style="margin:6px 0 0;font-size:13px;color:var(--muted);white-space:pre-wrap;">{html.escape(d['content'])}</p>
+            </div>
+            {actions_html}
+          </div>
+          {edit_box_html}
         </div>
         """
+
+    knowledge_js = (
+        """
+        <script>
+          (function() {
+            document.querySelectorAll("[data-edit-doc]").forEach(function(btn) {
+              btn.addEventListener("click", function() {
+                var id = btn.getAttribute("data-edit-doc");
+                var box = document.getElementById("editDocBox-" + id);
+                if (!box) return;
+                var isOpen = box.style.display === "block";
+                box.style.display = isOpen ? "none" : "block";
+                if (!isOpen) {
+                  var inp = box.querySelector("input[name='title']");
+                  if (inp) inp.focus();
+                }
+              });
+            });
+
+            document.querySelectorAll("[data-cancel-doc]").forEach(function(btn) {
+              btn.addEventListener("click", function() {
+                var id = btn.getAttribute("data-cancel-doc");
+                var box = document.getElementById("editDocBox-" + id);
+                var card = document.getElementById("kbCard-" + id);
+                if (box && card) {
+                  var curTitle = (card.querySelector(".kb-doc-title") || {}).textContent || "";
+                  var curContent = (card.querySelector(".kb-doc-content") || {}).textContent || "";
+                  var tInp = box.querySelector("input[name='title']");
+                  var cInp = box.querySelector("textarea[name='content']");
+                  var fb = box.querySelector(".kb-edit-fb");
+                  if (tInp) tInp.value = curTitle;
+                  if (cInp) cInp.value = curContent;
+                  if (fb) fb.textContent = "";
+                  box.style.display = "none";
+                }
+              });
+            });
+
+            document.querySelectorAll(".kb-edit-form").forEach(function(form) {
+              form.addEventListener("submit", function(ev) {
+                ev.preventDefault();
+                var id = form.getAttribute("data-doc-id");
+                var tInp = form.querySelector("input[name='title']");
+                var cInp = form.querySelector("textarea[name='content']");
+                var fb = form.querySelector(".kb-edit-fb");
+                var submitBtn = form.querySelector("button[type='submit']");
+                var titleVal = (tInp ? tInp.value : "").trim();
+                var contentVal = (cInp ? cInp.value : "").trim();
+                if (!titleVal || !contentVal) {
+                  if (fb) { fb.style.color = "var(--danger)"; fb.textContent = "Título y contenido son obligatorios."; }
+                  return;
+                }
+                if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = "Guardando..."; }
+                if (fb) { fb.style.color = "var(--muted)"; fb.textContent = "Actualizando memoria de IA..."; }
+                fetch("/api/v1/knowledge/" + encodeURIComponent(id), {
+                  method: "PATCH",
+                  credentials: "same-origin",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ title: titleVal, content: contentVal })
+                })
+                  .then(function(r) {
+                    return r.json().then(function(d) { return { ok: r.ok, data: d }; });
+                  })
+                  .then(function(res) {
+                    if (!res.ok) {
+                      throw new Error((res.data && res.data.detail) || "No se pudo actualizar el documento.");
+                    }
+                    var item = res.data.item || { title: titleVal, content: contentVal };
+                    var card = document.getElementById("kbCard-" + id);
+                    if (card) {
+                      var tEl = card.querySelector(".kb-doc-title");
+                      var cEl = card.querySelector(".kb-doc-content");
+                      if (tEl) tEl.textContent = item.title;
+                      if (cEl) cEl.textContent = item.content;
+                    }
+                    var box = document.getElementById("editDocBox-" + id);
+                    if (fb) { fb.style.color = "var(--brand)"; fb.textContent = "Documento actualizado en memoria."; }
+                    if (box) box.style.display = "none";
+                    var banner = document.getElementById("kbLiveNotice");
+                    if (banner) {
+                      banner.style.display = "flex";
+                      var sp = banner.querySelector("span");
+                      if (sp) sp.textContent = "Cambios guardados y sincronizados con la memoria de tu asistente IA.";
+                    }
+                  })
+                  .catch(function(err) {
+                    if (fb) { fb.style.color = "var(--danger)"; fb.textContent = (err && err.message) || "Error al guardar."; }
+                  })
+                  .finally(function() {
+                    if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = "Guardar cambios"; }
+                  });
+              });
+            });
+          })();
+        </script>
+        """
+        if can_edit
+        else ""
+    )
 
     body = f"""
     <h1 style="margin:0 0 6px;font-size:24px;">Base de conocimiento</h1>
     <p style="color:var(--muted);font-size:13.5px;margin-top:0;margin-bottom:20px;">Precios, horarios, políticas y guías comerciales consultadas en tiempo real.</p>
+    {_notice_box(saved, "ok")}{_notice_box(error, "err")}
+    <div id="kbLiveNotice" style="display:none;align-items:center;gap:8px;background:var(--brand-soft);border:1px solid var(--brand-border);color:var(--brand);padding:11px 14px;border-radius:10px;margin-bottom:16px;font-size:13px;font-weight:500;">{UI_ICONS["check"]}<span></span></div>
     {add_card}{docs_html or "<p style='color:var(--muted);font-size:13px;'>Aún no hay documentos.</p>"}
+    {knowledge_js}
     """
     return _shell(tenant, "knowledge", "Base de Conocimiento", body)
 
@@ -4987,7 +5239,33 @@ async def knowledge_add(
 ):
     verify_same_origin(request)
     await add_knowledge_doc(tenant["tenant_id"], title, content)
-    return RedirectResponse(url="/knowledge", status_code=303)
+    return RedirectResponse(url="/knowledge?saved=Documento+guardado+en+memoria", status_code=303)
+
+
+@app.post("/knowledge/update")
+async def knowledge_update_form(
+    request: Request,
+    doc_id: int = Form(...),
+    title: str = Form(...),
+    content: str = Form(...),
+    tenant: dict = Depends(require_permission("knowledge.edit")),
+):
+    verify_same_origin(request)
+    updated = await update_knowledge_doc(tenant["tenant_id"], doc_id, title, content)
+    if not updated:
+        return RedirectResponse(url="/knowledge?error=No+se+pudo+actualizar+el+documento", status_code=303)
+    await log_audit_event(
+        tenant["tenant_id"],
+        "knowledge.updated",
+        "user",
+        str(tenant["user_id"]),
+        tenant["user_email"],
+        "knowledge_doc",
+        str(doc_id),
+        _get_client_ip(request),
+        after_data={"title": updated["title"], "content_len": len(updated["content"])},
+    )
+    return RedirectResponse(url="/knowledge?saved=Documento+actualizado+en+memoria", status_code=303)
 
 
 @app.post("/knowledge/delete")
@@ -4996,7 +5274,7 @@ async def knowledge_delete(
 ):
     verify_same_origin(request)
     await delete_knowledge_doc(tenant["tenant_id"], doc_id)
-    return RedirectResponse(url="/knowledge", status_code=303)
+    return RedirectResponse(url="/knowledge?saved=Documento+eliminado", status_code=303)
 
 
 # --- Settings: Integrations & Email Branding (SOLO Dueño) ---
@@ -5062,7 +5340,7 @@ async def settings_page(
       <h3 style="margin:0;">Empresa y reglas de escalado</h3>
       <input class="input" name="company_name" value="{html.escape(tenant['company_name'])}" required>
       <input class="input" name="website" value="{html.escape(tenant.get('website', ''))}" placeholder="Sitio web">
-      <input class="input" name="call_slots" value="{html.escape(tenant.get('call_slots', ''))}" required>
+      <input class="input" name="call_slots" value="{html.escape(tenant.get('call_slots', ''))}" placeholder="Opcional: enlace de Google Calendar / Calendly o referencia general de horario">
       <textarea class="textarea" name="escalation_rules" rows="2" required>{html.escape(tenant.get('escalation_rules', ''))}</textarea>
       <input class="input" name="human_agent_phone" value="{html.escape(tenant.get('human_agent_phone', ''))}" placeholder="WhatsApp supervisor">
 
@@ -5183,7 +5461,7 @@ async def settings_save(
     request: Request,
     company_name: str = Form(...),
     website: str = Form(""),
-    call_slots: str = Form(...),
+    call_slots: str = Form(""),
     escalation_rules: str = Form(...),
     human_agent_phone: str = Form(""),
     shopify_domain: str = Form(""),

@@ -44,7 +44,7 @@ async def init_db() -> None:
                             company_name TEXT NOT NULL,
                             website TEXT NOT NULL DEFAULT '',
                             company_logo_url TEXT NOT NULL DEFAULT '',
-                            call_slots TEXT NOT NULL DEFAULT '10:30 AM, 4:30 PM, 6:30 PM',
+                            call_slots TEXT NOT NULL DEFAULT '',
                             escalation_rules TEXT NOT NULL DEFAULT 'Escalar si el cliente pide hablar con un especialista o expresa molestia.',
                             human_agent_phone TEXT NOT NULL DEFAULT '',
                             meta_ad_account_id TEXT NOT NULL DEFAULT '',
@@ -322,7 +322,7 @@ async def init_db() -> None:
                             "algorithm",
                             "Algorithm Soluciones",
                             "https://algorithmsoluciones.com",
-                            "10:30 AM CET, 4:30 PM CET, 6:30 PM CET",
+                            "",
                             "Escalar a humano si pide cotización empresarial compleja a medida, pide hablar con un especialista o expresa molestia.",
                             DEFAULT_HUMAN_AGENT_PHONE,
                             lead_key,
@@ -1695,6 +1695,29 @@ async def add_knowledge_doc(tenant_id: str, title: str, content: str) -> None:
             title.strip()[:120],
             content.strip()[:4000],
         )
+
+
+async def update_knowledge_doc(
+    tenant_id: str, doc_id: int, title: str, content: str
+) -> Optional[dict]:
+    clean_title = (title or "").strip()[:120]
+    clean_content = (content or "").strip()[:4000]
+    if not clean_title or not clean_content:
+        return None
+    async with _pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE knowledge_docs
+            SET title = $3, content = $4
+            WHERE tenant_id = $1 AND id = $2
+            RETURNING id, title, content;
+            """,
+            tenant_id,
+            int(doc_id),
+            clean_title,
+            clean_content,
+        )
+        return dict(row) if row else None
 
 
 async def delete_knowledge_doc(tenant_id: str, doc_id: int) -> None:

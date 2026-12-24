@@ -66,6 +66,7 @@ from app.database import (
     revoke_user_session,
     save_message,
     update_agent,
+    update_knowledge_doc,
     update_lead_crm,
 )
 from app.modules.inventory.service import (
@@ -141,6 +142,11 @@ class AgentUpdatePayload(BaseModel):
     channel_account_id: str = Field("", max_length=60)
     system_instructions: str = Field(..., min_length=1, max_length=2000)
     access_token: str = Field("", max_length=1000)
+
+
+class KnowledgeUpdatePayload(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+    content: str = Field(..., min_length=1, max_length=4000)
 
 
 class LeadUpdatePayload(BaseModel):
@@ -1020,6 +1026,58 @@ async def api_knowledge(tenant: dict[str, Any] = Depends(require_api_user)):
             "items": await get_knowledge_docs(tenant["tenant_id"]),
         }
     )
+
+
+async def _handle_api_knowledge_update(
+    doc_id: int,
+    request: Request,
+    payload: KnowledgeUpdatePayload,
+    tenant: dict[str, Any],
+) -> dict[str, Any]:
+    _verify_api_origin(request)
+    clean_title = payload.title.strip()[:120]
+    clean_content = payload.content.strip()[:4000]
+    if not clean_title or not clean_content:
+        raise HTTPException(
+            status_code=400, detail="El título y el contenido son obligatorios."
+        )
+    updated = await update_knowledge_doc(
+        tenant["tenant_id"], doc_id, clean_title, clean_content
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Documento no encontrado.")
+    await log_audit_event(
+        tenant["tenant_id"],
+        "knowledge.updated",
+        "user",
+        str(tenant["user_id"]),
+        tenant["user_email"],
+        "knowledge_doc",
+        str(doc_id),
+        get_client_ip(request),
+        after_data={"title": updated["title"], "content_len": len(updated["content"])},
+    )
+    return {"ok": True, "item": updated}
+
+
+@router.put("/api/v1/knowledge/{doc_id}")
+async def api_knowledge_put(
+    doc_id: int,
+    request: Request,
+    payload: KnowledgeUpdatePayload,
+    tenant: dict[str, Any] = Depends(require_api_permission("knowledge.edit")),
+):
+    return await _handle_api_knowledge_update(doc_id, request, payload, tenant)
+
+
+@router.patch("/api/v1/knowledge/{doc_id}")
+async def api_knowledge_patch(
+    doc_id: int,
+    request: Request,
+    payload: KnowledgeUpdatePayload,
+    tenant: dict[str, Any] = Depends(require_api_permission("knowledge.edit")),
+):
+    return await _handle_api_knowledge_update(doc_id, request, payload, tenant)
 
 
 @router.get("/api/v1/ads/summary")

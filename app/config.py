@@ -99,6 +99,26 @@ SALES_WHATSAPP_NUMBER = "".join(
     ch for ch in os.getenv("SALES_WHATSAPP_NUMBER", "525568910731").strip() if ch.isdigit()
 )
 SALES_WHATSAPP_DISPLAY = os.getenv("SALES_WHATSAPP_DISPLAY", "+52 55 6891 0731").strip()
+
+
+def _format_whatsapp_display(raw_env: str, digits: str) -> str:
+    clean = (raw_env or "").strip()
+    if clean and any(ch.isspace() for ch in clean):
+        return clean if clean.startswith("+") else f"+{clean}"
+    d = digits or ""
+    if len(d) == 12 and d.startswith("52"):
+        return f"+52 {d[2:5]} {d[5:8]} {d[8:]}"
+    return f"+{d}" if d else "+52 442 537 3030"
+
+
+_RAW_SPECIALIST_WA = os.getenv("SPECIALIST_WHATSAPP_NUMBER", "+524425373030").strip()
+SPECIALIST_WHATSAPP_NUMBER = (
+    "".join(ch for ch in _RAW_SPECIALIST_WA if ch.isdigit()) or "524425373030"
+)
+SPECIALIST_WHATSAPP_DISPLAY = (
+    os.getenv("SPECIALIST_WHATSAPP_DISPLAY", "").strip()
+    or _format_whatsapp_display(_RAW_SPECIALIST_WA, SPECIALIST_WHATSAPP_NUMBER)
+)
 SALES_CONTACT_EMAIL = os.getenv(
     "SALES_CONTACT_EMAIL", "comercial@algorithmsoluciones.com"
 ).strip()

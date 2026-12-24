@@ -148,6 +148,7 @@ def resolve_vip_setup_price_id(tier: str = "chico", currency: str = "USD") -> st
 def build_sales_whatsapp_url(
     tenant: dict | None = None,
     subject: str = "Algorithm Growth OS",
+    wa_number: str | None = None,
 ) -> str:
     company = ((tenant or {}).get("company_name") or "").strip()
     email = ((tenant or {}).get("user_email") or "").strip()
@@ -156,7 +157,8 @@ def build_sales_whatsapp_url(
         msg = f"Hola equipo de Algorithm Soluciones, {who}. Me interesa: {subject}. ¿Podemos agendar?"
     else:
         msg = f"Hola equipo de Algorithm Soluciones, me interesa información sobre {subject}."
-    wa_num = SALES_WHATSAPP_NUMBER or "525568910731"
+    custom_digits = "".join(ch for ch in (wa_number or "") if ch.isdigit())
+    wa_num = custom_digits or SALES_WHATSAPP_NUMBER or "525568910731"
     return f"https://wa.me/{wa_num}?text={quote(msg)}"
 
 
