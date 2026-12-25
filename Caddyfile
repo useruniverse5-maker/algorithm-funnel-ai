@@ -95,6 +95,55 @@ panel.algorithmsoluciones.com {
         respond "Method Not Allowed" 405
     }
 
+    # --- Dedicated Commercial Landing (/growth — Algorithm Growth OS Plan Llave en Mano) ---
+    @growth_noslash {
+        method GET HEAD
+        path /growth
+    }
+    handle @growth_noslash {
+        header X-Frame-Options "DENY"
+        redir * /growth/ 308
+    }
+
+    @growth_index {
+        method GET HEAD
+        path /growth/
+    }
+    handle @growth_index {
+        header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; media-src 'self'; script-src 'self' 'unsafe-inline'; connect-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'; upgrade-insecure-requests"
+        header X-Frame-Options "DENY"
+        header X-Content-Type-Options "nosniff"
+        header Referrer-Policy "strict-origin-when-cross-origin"
+        header Cache-Control "public, max-age=600"
+        rewrite * /index.html
+        root * /srv/growth
+        file_server
+    }
+
+    @growth_assets {
+        method GET HEAD
+        path /growth/assets/*
+    }
+    handle @growth_assets {
+        header X-Frame-Options "DENY"
+        header X-Content-Type-Options "nosniff"
+        header Referrer-Policy "strict-origin-when-cross-origin"
+        header Cache-Control "public, max-age=86400"
+        uri strip_prefix /growth
+        root * /srv/growth
+        file_server
+    }
+
+    @growth_bad_method {
+        not method GET HEAD
+        path /growth /growth/ /growth/assets/*
+    }
+    handle @growth_bad_method {
+        header Allow "GET, HEAD"
+        header X-Frame-Options "DENY"
+        respond "Method Not Allowed" 405
+    }
+
     # --- Application Backend (FastAPI) ---
     handle {
         @not_widget {

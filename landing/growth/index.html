@@ -1,0 +1,1312 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Algorithm Growth OS — Plan Llave en Mano | WhatsApp Cloud API + IA 24/7</title>
+  <meta name="description" content="Tu WhatsApp atendiendo, calificando y agendando 24/7 con IA oficial de Meta. Implementación Llave en Mano sin tocar código y soporte directo 1 a 1." />
+  <meta name="theme-color" content="#050B18" />
+  <link rel="icon" href="assets/favicon.ico" type="image/x-icon" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg-obsidian: #050B18;
+      --bg-midnight: #0B0D1B;
+      --surface: rgba(11, 13, 27, 0.78);
+      --surface-strong: rgba(13, 18, 36, 0.92);
+      --blue: #2B7FFF;
+      --violet: #7B2CBF;
+      --cyan: #00F6FF;
+      --crimson: #E62249;
+      --text: #F6F7FB;
+      --muted: #A2B0CC;
+      --muted-2: #7584A4;
+      --border: rgba(246, 247, 251, 0.11);
+      --border-glow: rgba(0, 246, 255, 0.34);
+      --font-display: "Space Grotesk", system-ui, -apple-system, sans-serif;
+      --font-body: "Manrope", system-ui, -apple-system, sans-serif;
+      --radius-lg: 22px;
+      --radius-md: 16px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; overflow-x: hidden; background: var(--bg-obsidian); }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      overflow-x: hidden;
+      background:
+        radial-gradient(900px 600px at 12% 4%, rgba(43, 127, 255, 0.18), transparent 65%),
+        radial-gradient(820px 580px at 88% 12%, rgba(123, 44, 191, 0.22), transparent 65%),
+        radial-gradient(760px 560px at 50% 65%, rgba(0, 246, 255, 0.08), transparent 70%),
+        linear-gradient(180deg, var(--bg-obsidian) 0%, var(--bg-midnight) 52%, var(--bg-obsidian) 100%);
+      color: var(--text);
+      font-family: var(--font-body);
+      font-size: 15.5px;
+      line-height: 1.62;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    h1, h2, h3, h4 {
+      font-family: var(--font-display);
+      letter-spacing: -0.03em;
+      line-height: 1.09;
+      margin: 0;
+      color: var(--text);
+    }
+
+    a { color: inherit; text-decoration: none; }
+    button { font-family: inherit; cursor: pointer; }
+
+    /* Subtle luminous neural circuit canvas background */
+    #neuralBg {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 0;
+      pointer-events: none;
+      opacity: 0.72;
+    }
+
+    .grid-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      background-image:
+        linear-gradient(rgba(43, 127, 255, 0.045) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(43, 127, 255, 0.045) 1px, transparent 1px);
+      background-size: 64px 64px;
+      mask-image: radial-gradient(ellipse 85% 75% at 50% 35%, #000 35%, transparent 100%);
+      -webkit-mask-image: radial-gradient(ellipse 85% 75% at 50% 35%, #000 35%, transparent 100%);
+    }
+
+    .page-layer { position: relative; z-index: 2; }
+    .container { max-width: 1180px; margin: 0 auto; padding: 0 22px; }
+
+    /* Navbar */
+    .nav-wrap {
+      position: sticky;
+      top: 0;
+      z-index: 80;
+      background: rgba(5, 11, 24, 0.78);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border-bottom: 1px solid rgba(246, 247, 251, 0.08);
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 74px;
+      gap: 16px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand img {
+      height: 36px;
+      width: auto;
+      display: block;
+      object-fit: contain;
+    }
+    .brand-tag {
+      font-family: var(--font-display);
+      font-size: 11.5px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--cyan);
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(0, 246, 255, 0.09);
+      border: 1px solid rgba(0, 246, 255, 0.28);
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 28px;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .nav-links a { transition: color 0.2s ease; }
+    .nav-links a:hover { color: var(--text); }
+    .nav-actions { display: flex; align-items: center; gap: 10px; }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 13px 22px;
+      border-radius: 13px;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 14.5px;
+      letter-spacing: -0.01em;
+      border: 1px solid transparent;
+      transition: transform 0.2s ease, box-shadow 0.25s ease, border-color 0.2s ease, background 0.2s ease;
+      white-space: nowrap;
+    }
+    .btn:active { transform: translateY(1px) scale(0.99); }
+    .btn-primary {
+      background: linear-gradient(135deg, var(--blue) 0%, var(--violet) 100%);
+      color: #ffffff;
+      box-shadow: 0 12px 32px rgba(43, 127, 255, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+    }
+    .btn-primary:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 18px 42px rgba(43, 127, 255, 0.50), 0 0 24px rgba(0, 246, 255, 0.22);
+    }
+    .btn-cyan {
+      background: linear-gradient(135deg, #00F6FF 0%, #2B7FFF 100%);
+      color: #050B18;
+      box-shadow: 0 12px 32px rgba(0, 246, 255, 0.28);
+    }
+    .btn-cyan:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 18px 42px rgba(0, 246, 255, 0.42);
+    }
+    .btn-ghost {
+      background: rgba(246, 247, 251, 0.05);
+      border-color: rgba(246, 247, 251, 0.16);
+      color: var(--text);
+    }
+    .btn-ghost:hover {
+      background: rgba(246, 247, 251, 0.10);
+      border-color: rgba(0, 246, 255, 0.42);
+      transform: translateY(-1px);
+    }
+    .btn-sm { padding: 9px 16px; font-size: 13.5px; border-radius: 10px; }
+    .btn-lg { padding: 15px 28px; font-size: 15.5px; border-radius: 14px; }
+
+    /* Badges */
+    .badge-crimson {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(230, 34, 73, 0.16);
+      border: 1px solid rgba(230, 34, 73, 0.55);
+      color: #FF6E8A;
+      font-family: var(--font-display);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+      box-shadow: 0 0 24px rgba(230, 34, 73, 0.22);
+    }
+    .badge-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--crimson);
+      box-shadow: 0 0 10px var(--crimson);
+      animation: pulseDot 1.8s infinite;
+    }
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(1.35); }
+    }
+
+    .gradient-text {
+      background: linear-gradient(95deg, #00F6FF 0%, #2B7FFF 52%, #C084FC 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    /* Hero */
+    .hero {
+      padding: 64px 0 84px;
+    }
+    .hero-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(300px, 0.85fr);
+      gap: 54px;
+      align-items: center;
+    }
+    .hero h1 {
+      margin-top: 20px;
+      font-size: clamp(36px, 4.9vw, 60px);
+      font-weight: 700;
+      line-height: 1.05;
+    }
+    .hero-sub {
+      margin: 22px 0 0;
+      font-size: clamp(16px, 1.6vw, 18.5px);
+      color: var(--muted);
+      max-width: 580px;
+    }
+    .hero-sub strong { color: var(--text); font-weight: 700; }
+    .hero-ctas {
+      margin-top: 30px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      align-items: center;
+    }
+    .hero-proof {
+      margin-top: 34px;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      max-width: 560px;
+    }
+    .proof-item {
+      padding: 14px 16px;
+      border-radius: 14px;
+      background: rgba(11, 13, 27, 0.72);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(10px);
+    }
+    .proof-val {
+      font-family: var(--font-display);
+      font-size: 24px;
+      font-weight: 700;
+      color: var(--cyan);
+      line-height: 1.1;
+    }
+    .proof-lbl {
+      margin-top: 4px;
+      font-size: 12.5px;
+      color: var(--muted);
+      line-height: 1.3;
+    }
+
+    /* 3D Floating Smartphone Video Stage */
+    .phone-stage {
+      position: relative;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      perspective: 1200px;
+      padding: 12px 0;
+    }
+    .phone-glow {
+      position: absolute;
+      width: 340px;
+      height: 520px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(43, 127, 255, 0.34) 0%, rgba(123, 44, 191, 0.24) 45%, transparent 72%);
+      filter: blur(36px);
+      z-index: 0;
+      pointer-events: none;
+    }
+    .phone-3d {
+      position: relative;
+      z-index: 2;
+      width: min(334px, 86vw);
+      aspect-ratio: 9 / 16;
+      padding: 11px;
+      border-radius: 42px;
+      background: linear-gradient(155deg, rgba(255, 255, 255, 0.24) 0%, rgba(43, 127, 255, 0.24) 35%, rgba(123, 44, 191, 0.28) 70%, rgba(0, 246, 255, 0.26) 100%);
+      box-shadow:
+        0 38px 90px rgba(0, 0, 0, 0.72),
+        0 0 42px rgba(43, 127, 255, 0.24),
+        inset 0 1px 2px rgba(255, 255, 255, 0.35);
+      transform-style: preserve-3d;
+      animation: floatPhone 6.5s ease-in-out infinite;
+      transition: transform 0.22s ease-out;
+    }
+    @keyframes floatPhone {
+      0%, 100% { transform: translateY(0px) rotateY(-6deg) rotateX(2deg); }
+      50% { transform: translateY(-10px) rotateY(-3deg) rotateX(4deg); }
+    }
+    .phone-3d.is-tilting { animation: none; }
+    .phone-screen {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      border-radius: 32px;
+      overflow: hidden;
+      background: #050914;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .phone-notch {
+      position: absolute;
+      top: 10px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 96px;
+      height: 22px;
+      border-radius: 999px;
+      background: #050914;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      z-index: 12;
+      pointer-events: none;
+    }
+    .phone-video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+      background: #050914;
+    }
+    .video-overlay-play {
+      position: absolute;
+      inset: 0;
+      z-index: 10;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      background: linear-gradient(180deg, rgba(5, 11, 24, 0.18) 0%, rgba(5, 11, 24, 0.52) 100%);
+      border: none;
+      width: 100%;
+      height: 100%;
+      color: #fff;
+      transition: opacity 0.28s ease;
+    }
+    .video-overlay-play.hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .play-orb {
+      width: 72px;
+      height: 72px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--blue), var(--violet));
+      border: 2px solid rgba(0, 246, 255, 0.72);
+      box-shadow: 0 0 38px rgba(0, 246, 255, 0.45), 0 14px 30px rgba(0, 0, 0, 0.55);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: transform 0.2s ease;
+    }
+    .video-overlay-play:hover .play-orb { transform: scale(1.08); }
+    .play-caption {
+      font-family: var(--font-display);
+      font-size: 13px;
+      font-weight: 700;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(5, 11, 24, 0.84);
+      border: 1px solid rgba(0, 246, 255, 0.35);
+      color: var(--text);
+    }
+    .video-controls-bar {
+      position: absolute;
+      bottom: 14px;
+      left: 12px;
+      right: 12px;
+      z-index: 15;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      pointer-events: none;
+    }
+    .vid-pill-btn {
+      pointer-events: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 12px;
+      border-radius: 999px;
+      background: rgba(5, 11, 24, 0.84);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(246, 247, 251, 0.22);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 700;
+      transition: border-color 0.2s ease, background 0.2s ease;
+    }
+    .vid-pill-btn:hover {
+      border-color: var(--cyan);
+      background: rgba(11, 13, 27, 0.96);
+    }
+
+    /* Floating chips around smartphone */
+    .float-chip {
+      position: absolute;
+      z-index: 5;
+      pointer-events: none;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 10px 14px;
+      border-radius: 14px;
+      background: rgba(11, 13, 27, 0.90);
+      backdrop-filter: blur(12px);
+      border: 1px solid rgba(0, 246, 255, 0.30);
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--text);
+      white-space: nowrap;
+    }
+    .float-chip.top-right { top: 38px; right: -12px; }
+    .float-chip.bottom-left { bottom: 92px; left: -42px; border-color: rgba(123, 44, 191, 0.5); }
+
+    /* Sections */
+    section { padding: 82px 0; }
+    .section-head {
+      text-align: center;
+      max-width: 740px;
+      margin: 0 auto 48px;
+    }
+    .section-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-display);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--cyan);
+      margin-bottom: 14px;
+    }
+    .section-head h2 {
+      font-size: clamp(29px, 3.8vw, 44px);
+      font-weight: 700;
+    }
+    .section-head p {
+      margin: 14px auto 0;
+      color: var(--muted);
+      font-size: 16px;
+    }
+
+    /* Interactive 3D Tilt Glass Cards */
+    .tilt-card {
+      position: relative;
+      border-radius: var(--radius-lg);
+      background: linear-gradient(160deg, rgba(16, 22, 42, 0.86) 0%, rgba(11, 13, 27, 0.90) 100%);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      padding: 28px;
+      transform-style: preserve-3d;
+      transition: transform 0.22s ease-out, border-color 0.25s ease, box-shadow 0.25s ease;
+      overflow: hidden;
+    }
+    .tilt-card::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      background: radial-gradient(420px circle at var(--mx, 50%) var(--my, 50%), rgba(0, 246, 255, 0.14), transparent 60%);
+      opacity: 0;
+      transition: opacity 0.25s ease;
+      pointer-events: none;
+    }
+    .tilt-card:hover::before { opacity: 1; }
+    .tilt-card:hover {
+      border-color: rgba(43, 127, 255, 0.48);
+      box-shadow: 0 26px 65px rgba(0, 0, 0, 0.55), 0 0 32px rgba(43, 127, 255, 0.16);
+    }
+
+    /* 3 Steps Grid */
+    .steps-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 22px;
+    }
+    .step-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 48px;
+      height: 48px;
+      border-radius: 14px;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 18px;
+      color: var(--cyan);
+      background: linear-gradient(135deg, rgba(43, 127, 255, 0.22), rgba(123, 44, 191, 0.26));
+      border: 1px solid rgba(0, 246, 255, 0.35);
+      margin-bottom: 18px;
+    }
+    .tilt-card h3 { font-size: 21px; margin-bottom: 10px; }
+    .tilt-card p { margin: 0; color: var(--muted); font-size: 14.5px; }
+
+    /* Turnkey Block */
+    .turnkey-panel {
+      border-radius: 26px;
+      background:
+        radial-gradient(620px 360px at 90% 10%, rgba(123, 44, 191, 0.24), transparent 65%),
+        radial-gradient(560px 340px at 10% 90%, rgba(43, 127, 255, 0.20), transparent 65%),
+        rgba(11, 13, 27, 0.88);
+      border: 1px solid rgba(43, 127, 255, 0.32);
+      padding: 46px;
+      box-shadow: 0 32px 80px rgba(0, 0, 0, 0.55);
+    }
+    .turnkey-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
+      gap: 40px;
+      align-items: center;
+    }
+    .turnkey-list {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .turnkey-item {
+      padding: 20px;
+      border-radius: 16px;
+      background: rgba(5, 11, 24, 0.72);
+      border: 1px solid var(--border);
+      transition: border-color 0.22s ease, transform 0.22s ease;
+    }
+    .turnkey-item:hover {
+      border-color: rgba(0, 246, 255, 0.42);
+      transform: translateY(-3px);
+    }
+    .turnkey-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 11px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(43, 127, 255, 0.18);
+      border: 1px solid rgba(0, 246, 255, 0.30);
+      color: var(--cyan);
+      margin-bottom: 12px;
+    }
+    .turnkey-item h4 { font-size: 16px; margin-bottom: 6px; }
+    .turnkey-item p { margin: 0; font-size: 13.5px; color: var(--muted); line-height: 1.5; }
+
+    /* Plans Grid (NO PRICES) */
+    .plans-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 24px;
+      align-items: stretch;
+    }
+    .plan-card {
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .plan-card.featured {
+      border-color: rgba(0, 246, 255, 0.52);
+      background:
+        radial-gradient(480px 260px at 50% 0%, rgba(43, 127, 255, 0.22), transparent 68%),
+        linear-gradient(165deg, rgba(16, 24, 48, 0.95) 0%, rgba(11, 13, 27, 0.96) 100%);
+      box-shadow: 0 28px 72px rgba(0, 0, 0, 0.65), 0 0 42px rgba(43, 127, 255, 0.22);
+    }
+    .plan-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .plan-kicker {
+      font-family: var(--font-display);
+      font-size: 12.5px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--cyan);
+    }
+    .plan-badge-rec {
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: var(--crimson);
+      color: #ffffff;
+      font-family: var(--font-display);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+      box-shadow: 0 0 20px rgba(230, 34, 73, 0.55);
+    }
+    .plan-title { font-size: 27px; font-weight: 700; }
+    .plan-quote-note {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--cyan);
+      padding: 6px 12px;
+      border-radius: 10px;
+      background: rgba(0, 246, 255, 0.08);
+      border: 1px solid rgba(0, 246, 255, 0.22);
+      align-self: flex-start;
+    }
+    .plan-features {
+      list-style: none;
+      padding: 0;
+      margin: 4px 0 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      flex: 1;
+    }
+    .plan-features li {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      font-size: 14px;
+      color: #D7E0F2;
+    }
+    .chk {
+      color: var(--cyan);
+      font-weight: 800;
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+
+    /* Final CTA */
+    .cta-box {
+      border-radius: 26px;
+      padding: 54px 32px;
+      text-align: center;
+      background:
+        radial-gradient(640px 280px at 50% 0%, rgba(0, 246, 255, 0.16), transparent 68%),
+        linear-gradient(145deg, rgba(43, 127, 255, 0.18) 0%, rgba(123, 44, 191, 0.24) 100%);
+      border: 1px solid rgba(0, 246, 255, 0.34);
+      box-shadow: 0 30px 80px rgba(0, 0, 0, 0.6);
+    }
+    .cta-box h2 {
+      font-size: clamp(28px, 3.8vw, 44px);
+      max-width: 780px;
+      margin: 14px auto 0;
+    }
+    .cta-box p {
+      max-width: 620px;
+      margin: 14px auto 28px;
+      color: #CBD5E9;
+      font-size: 16px;
+    }
+    .demo-keyword {
+      display: inline-block;
+      padding: 2px 10px;
+      border-radius: 8px;
+      background: rgba(0, 246, 255, 0.14);
+      border: 1px solid rgba(0, 246, 255, 0.42);
+      color: var(--cyan);
+      font-family: var(--font-display);
+      font-weight: 700;
+    }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid rgba(246, 247, 251, 0.08);
+      padding: 34px 0 96px;
+      color: var(--muted-2);
+      font-size: 13.5px;
+    }
+    .footer-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+    .footer-links {
+      display: flex;
+      gap: 18px;
+      flex-wrap: wrap;
+    }
+    .footer-links a:hover { color: var(--text); }
+
+    /* Floating WhatsApp FAB */
+    .wa-fab {
+      position: fixed;
+      right: 22px;
+      bottom: 22px;
+      z-index: 90;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 13px 20px;
+      border-radius: 999px;
+      background: linear-gradient(135deg, #25D366 0%, #128C7E 100%);
+      color: #ffffff;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 14px;
+      box-shadow: 0 16px 38px rgba(37, 211, 102, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.22);
+      transition: transform 0.2s ease, box-shadow 0.25s ease;
+    }
+    .wa-fab:hover {
+      transform: translateY(-3px) scale(1.02);
+      box-shadow: 0 22px 48px rgba(37, 211, 102, 0.56);
+    }
+
+    /* Scroll reveal animations */
+    .reveal {
+      opacity: 0;
+      transform: translateY(26px);
+      transition: opacity 0.65s cubic-bezier(0.22, 1, 0.36, 1), transform 0.65s cubic-bezier(0.22, 1, 0.36, 1);
+      transition-delay: var(--delay, 0ms);
+    }
+    .reveal.is-visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    /* Responsive */
+    @media (max-width: 980px) {
+      .hero-grid { grid-template-columns: 1fr; gap: 42px; text-align: center; }
+      .hero-sub { margin-left: auto; margin-right: auto; }
+      .hero-ctas { justify-content: center; }
+      .hero-proof { margin-left: auto; margin-right: auto; }
+      .steps-grid, .plans-grid, .turnkey-grid { grid-template-columns: 1fr; }
+      .turnkey-panel { padding: 30px 22px; }
+      .nav-links { display: none; }
+      .float-chip.top-right { right: 4px; top: 18px; }
+      .float-chip.bottom-left { left: 4px; bottom: 84px; }
+    }
+    @media (max-width: 600px) {
+      .hero { padding: 36px 0 58px; }
+      .badge-crimson { font-size: 10.5px; padding: 6px 12px; letter-spacing: 0.045em; }
+      section { padding: 58px 0; }
+      .hero-proof { grid-template-columns: repeat(3, 1fr); gap: 8px; }
+      .proof-item { padding: 11px 10px; }
+      .proof-val { font-size: 19px; }
+      .turnkey-list { grid-template-columns: 1fr; }
+      .brand-tag, .nav-panel-btn { display: none; }
+      .float-chip { display: none; }
+      .wa-fab span { font-size: 13px; }
+      .wa-fab { right: 14px; bottom: 14px; padding: 12px 16px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .phone-3d, .badge-dot { animation: none; }
+      .reveal { opacity: 1; transform: none; transition: none; }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="neuralBg" aria-hidden="true"></canvas>
+  <div class="grid-overlay" aria-hidden="true"></div>
+
+  <div class="page-layer">
+    <!-- NAVBAR -->
+    <header class="nav-wrap">
+      <div class="container nav">
+        <a href="#top" class="brand" aria-label="Algorithm Growth OS">
+          <img src="assets/logo-dark.png" alt="Algorithm Soluciones" />
+          <span class="brand-tag">Growth OS</span>
+        </a>
+        <nav class="nav-links" aria-label="Navegación principal">
+          <a href="#como-funciona">Cómo funciona</a>
+          <a href="#llave-en-mano">Plan Llave en Mano</a>
+          <a href="#planes">Planes</a>
+        </nav>
+        <div class="nav-actions">
+          <a href="/login" class="btn btn-ghost btn-sm nav-panel-btn">Acceder al panel</a>
+          <a
+            href="https://wa.me/5214425373030?text=DEMO"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="btn btn-primary btn-sm"
+          >
+            Probar bot en vivo
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <!-- HERO -->
+    <main id="top">
+      <section class="hero">
+        <div class="container hero-grid">
+          <div class="reveal is-visible">
+            <span class="badge-crimson">
+              <span class="badge-dot"></span>
+              Plan Llave en Mano · Meta Cloud API Oficial
+            </span>
+            <h1>
+              Tu WhatsApp atendiendo, calificando y agendando
+              <span class="gradient-text">24/7 con IA</span>
+            </h1>
+            <p class="hero-sub">
+              <strong>WhatsApp Cloud API Oficial + Implementación Llave en Mano + Soporte Directo.</strong>
+              Conectamos tu línea oficial, entrenamos el asistente con tu catálogo y reglas comerciales, y te entregamos el panel listo para vender esta misma semana.
+            </p>
+            <div class="hero-ctas">
+              <a
+                href="https://wa.me/5214425373030?text=Hola%2C%20quiero%20probar%20la%20DEMO%20de%20Algorithm%20Growth%20OS%20Plan%20Llave%20en%20Mano"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn btn-cyan btn-lg"
+              >
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20.52 3.48A11.86 11.86 0 0 0 12.05 0C5.5 0 .16 5.33.16 11.89c0 2.1.55 4.14 1.59 5.95L0 24l6.33-1.66a11.87 11.87 0 0 0 5.71 1.46h.01c6.55 0 11.89-5.34 11.89-11.9 0-3.18-1.24-6.16-3.42-8.42zm-8.47 18.3h-.01a9.87 9.87 0 0 1-5.03-1.38l-.36-.21-3.76.99 1-3.66-.24-.38a9.84 9.84 0 0 1-1.51-5.25c0-5.44 4.43-9.87 9.88-9.87 2.64 0 5.12 1.03 6.98 2.9a9.8 9.8 0 0 1 2.89 6.98c0 5.45-4.43 9.88-9.84 9.88zm5.42-7.4c-.3-.15-1.76-.87-2.03-.97-.27-.1-.47-.15-.67.15-.2.3-.77.97-.94 1.17-.17.2-.35.22-.65.07-.3-.15-1.25-.46-2.38-1.47-.88-.78-1.47-1.75-1.64-2.05-.17-.3-.02-.46.13-.61.13-.13.3-.35.45-.52.15-.17.2-.3.3-.5.1-.2.05-.37-.02-.52-.08-.15-.67-1.61-.92-2.21-.24-.58-.49-.5-.67-.51h-.57c-.2 0-.52.08-.8.37-.27.3-1.04 1.02-1.04 2.49s1.07 2.89 1.22 3.09c.15.2 2.1 3.21 5.09 4.5.71.31 1.27.49 1.7.63.72.23 1.37.2 1.88.12.57-.08 1.76-.72 2.01-1.41.25-.7.25-1.29.17-1.41-.07-.13-.27-.2-.57-.35z"/></svg>
+                <span>Cotizar y probar en WhatsApp</span>
+              </a>
+              <a href="#planes" class="btn btn-ghost btn-lg">Ver planes</a>
+            </div>
+            <div class="hero-proof">
+              <div class="proof-item">
+                <div class="proof-val">&lt; 3s</div>
+                <div class="proof-lbl">Tiempo de respuesta IA</div>
+              </div>
+              <div class="proof-item">
+                <div class="proof-val">24/7</div>
+                <div class="proof-lbl">Calificación y agenda</div>
+              </div>
+              <div class="proof-item">
+                <div class="proof-val">1 clic</div>
+                <div class="proof-lbl">Toma de control humano</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3D Floating Smartphone with Embedded Demo Video -->
+          <div class="phone-stage reveal is-visible" style="--delay: 120ms;">
+            <div class="phone-glow" aria-hidden="true"></div>
+
+            <div class="float-chip top-right" aria-hidden="true">
+              <span style="width:9px;height:9px;border-radius:50%;background:#00F6FF;box-shadow:0 0 10px #00F6FF;"></span>
+              <span>Cloud API Oficial · Activa</span>
+            </div>
+
+            <div class="phone-3d" data-tilt="phone" id="phoneFrame">
+              <div class="phone-screen">
+                <div class="phone-notch" aria-hidden="true"></div>
+                <video
+                  id="demoVideo"
+                  class="phone-video"
+                  src="assets/demo-llave-en-mano.mp4"
+                  poster="assets/demo-poster.jpg"
+                  playsinline
+                  preload="metadata"
+                  loop
+                ></video>
+
+                <button type="button" id="videoPlayOverlay" class="video-overlay-play" aria-label="Reproducir video demo con sonido">
+                  <span class="play-orb">
+                    <svg width="28" height="28" viewBox="0 0 24 24" fill="#ffffff" style="margin-left:3px;" aria-hidden="true">
+                      <polygon points="6 4 20 12 6 20 6 4"></polygon>
+                    </svg>
+                  </span>
+                  <span class="play-caption">Ver demo real (44s · con audio)</span>
+                </button>
+
+                <div class="video-controls-bar">
+                  <button type="button" id="btnTogglePlay" class="vid-pill-btn" aria-label="Pausar o reproducir">
+                    <span id="playStateLabel">▶ Reproducir</span>
+                  </button>
+                  <button type="button" id="btnToggleMute" class="vid-pill-btn" aria-label="Activar o silenciar sonido">
+                    <span id="muteStateLabel">🔊 Sonido</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="float-chip bottom-left" aria-hidden="true">
+              <span style="width:9px;height:9px;border-radius:50%;background:#E62249;box-shadow:0 0 10px #E62249;"></span>
+              <span>Soporte directo 1 a 1</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CÓMO FUNCIONA EN 3 PASOS -->
+      <section id="como-funciona">
+        <div class="container">
+          <div class="section-head reveal">
+            <div class="section-eyebrow">Cómo funciona</div>
+            <h2>De un mensaje entrante a un cliente listo para cerrar en <span class="gradient-text">3 pasos</span></h2>
+            <p>Operación híbrida inteligente: velocidad automática para captar cada lead y control humano inmediato para cerrar la venta.</p>
+          </div>
+
+          <div class="steps-grid">
+            <article class="tilt-card reveal" data-tilt style="--delay: 0ms;">
+              <div class="step-num">01</div>
+              <h3>Responde en segundos con tu catálogo</h3>
+              <p>Tu asistente contesta al instante por WhatsApp Business oficial usando tus precios reales, horarios, servicios y políticas — sin inventar información ni dejar clientes esperando.</p>
+            </article>
+
+            <article class="tilt-card reveal" data-tilt style="--delay: 90ms;">
+              <div class="step-num">02</div>
+              <h3>Califica, guarda en CRM y envía agenda o pago</h3>
+              <p>Identifica qué necesita cada prospecto, crea su ficha automáticamente en tu CRM visual y comparte tu enlace oficial de agendamiento o pago en el momento exacto.</p>
+            </article>
+
+            <article class="tilt-card reveal" data-tilt style="--delay: 180ms;">
+              <div class="step-num">03</div>
+              <h3>Pausas la IA y tomas el chat en 1 clic</h3>
+              <p>Cuando quieras intervenir para negociar o cerrar un caso especial, pausas el bot con un solo toque y respondes en vivo desde el mismo Inbox sin que la IA hable encima.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- BLOQUE PLAN LLAVE EN MANO -->
+      <section id="llave-en-mano">
+        <div class="container">
+          <div class="turnkey-panel reveal">
+            <div class="turnkey-grid">
+              <div>
+                <span class="badge-crimson" style="margin-bottom:18px;">Cero código · Implementación completa</span>
+                <h2 style="font-size:clamp(28px,3.6vw,42px);margin-bottom:16px;">
+                  Plan <span class="gradient-text">Llave en Mano</span>: nosotros hacemos todo por ti
+                </h2>
+                <p style="color:var(--muted);margin:0 0 24px;font-size:15.5px;">
+                  No pierdes semanas peleando con Meta for Developers, webhooks ni configuraciones técnicas. Nuestro equipo técnico implementa tu plataforma de punta a punta y te acompaña directamente en el día a día.
+                </p>
+                <a
+                  href="https://wa.me/5214425373030?text=Hola%2C%20quiero%20informaci%C3%B3n%20sobre%20la%20implementaci%C3%B3n%20Llave%20en%20Mano%20de%20Algorithm%20Growth%20OS"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="btn btn-primary btn-lg"
+                >
+                  Hablar con el equipo por WhatsApp
+                </a>
+              </div>
+
+              <div class="turnkey-list">
+                <div class="turnkey-item">
+                  <div class="turnkey-icon" aria-hidden="true">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                  </div>
+                  <h4>WhatsApp Cloud API Oficial</h4>
+                  <p>Conectamos y verificamos tu cuenta oficial de Meta con tokens cifrados de grado empresarial.</p>
+                </div>
+
+                <div class="turnkey-item">
+                  <div class="turnkey-icon" aria-hidden="true">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                  </div>
+                  <h4>Agente entrenado con tu negocio</h4>
+                  <p>Cargamos tu catálogo, precios, preguntas frecuentes, tono de marca y reglas de escalamiento.</p>
+                </div>
+
+                <div class="turnkey-item">
+                  <div class="turnkey-icon" aria-hidden="true">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="21" x2="9" y2="9"/></svg>
+                  </div>
+                  <h4>Panel listo para operar</h4>
+                  <p>Te entregamos tu Inbox omnicanal, CRM y plantillas oficiales funcionando esta misma semana.</p>
+                </div>
+
+                <div class="turnkey-item">
+                  <div class="turnkey-icon" aria-hidden="true">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                  </div>
+                  <h4>Soporte directo 1 a 1</h4>
+                  <p>Acompañamiento continuo y ajustes directo con nuestro equipo, sin tickets eternos.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- COMPARATIVA DE 3 PLANES (SIN PRECIOS — COTIZA CON EL BOT) -->
+      <section id="planes">
+        <div class="container">
+          <div class="section-head reveal">
+            <div class="section-eyebrow">Planes a medida</div>
+            <h2>Elige el plan ideal y <span class="gradient-text">cotiza al instante con el bot</span></h2>
+            <p>Cada negocio tiene un volumen y operación distinta. Haz clic en tu plan para recibir tu propuesta inmediata directo por WhatsApp.</p>
+          </div>
+
+          <div class="plans-grid">
+            <!-- STARTER -->
+            <article class="tilt-card plan-card reveal" data-tilt style="--delay: 0ms;">
+              <div class="plan-top">
+                <span class="plan-kicker">Inicio rápido</span>
+              </div>
+              <h3 class="plan-title">Starter</h3>
+              <p>Para negocios que quieren automatizar su atención inicial por WhatsApp y centralizar prospectos en CRM.</p>
+              <div class="plan-quote-note">Cotización personalizada vía WhatsApp</div>
+              <ul class="plan-features">
+                <li><span class="chk">✓</span><span>Conexión WhatsApp Cloud API Oficial</span></li>
+                <li><span class="chk">✓</span><span>Asistente IA con tu base de conocimiento</span></li>
+                <li><span class="chk">✓</span><span>Inbox en tiempo real + CRM de leads</span></li>
+                <li><span class="chk">✓</span><span>Toma de control humano en 1 clic</span></li>
+                <li><span class="chk">✓</span><span>Gestión de plantillas oficiales de Meta</span></li>
+              </ul>
+              <a
+                href="https://wa.me/5214425373030?text=Hola%2C%20me%20interesa%20cotizar%20el%20plan%20Starter%20de%20Algorithm%20Growth%20OS%20para%20mi%20negocio."
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn btn-ghost"
+                style="width:100%;"
+              >
+                Cotizar con el bot
+              </a>
+            </article>
+
+            <!-- GROWTH LLAVE EN MANO (RECOMENDADO) -->
+            <article class="tilt-card plan-card featured reveal" data-tilt style="--delay: 90ms;">
+              <div class="plan-top">
+                <span class="plan-kicker">Más elegido</span>
+                <span class="plan-badge-rec">Recomendado</span>
+              </div>
+              <h3 class="plan-title">Growth · Llave en Mano</h3>
+              <p>Nos encargamos de toda la integración, entrenamiento comercial y puesta en marcha con soporte directo 1 a 1.</p>
+              <div class="plan-quote-note">Implementación completa + Soporte directo</div>
+              <ul class="plan-features">
+                <li><span class="chk">✓</span><span><strong>Implementación 100% Llave en Mano</strong> (cero código)</span></li>
+                <li><span class="chk">✓</span><span>Conexión oficial WhatsApp Cloud API + Instagram / Messenger</span></li>
+                <li><span class="chk">✓</span><span>Entrenamiento completo con tus precios, catálogo y reglas</span></li>
+                <li><span class="chk">✓</span><span>Embudos de seguimiento automático + enlace de agenda/pago</span></li>
+                <li><span class="chk">✓</span><span><strong>Soporte directo 1 a 1</strong> con nuestro equipo técnico</span></li>
+              </ul>
+              <a
+                href="https://wa.me/5214425373030?text=Hola%2C%20me%20interesa%20cotizar%20el%20plan%20Growth%20Llave%20en%20Mano%20de%20Algorithm%20Growth%20OS%20con%20soporte%20directo."
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn btn-cyan"
+                style="width:100%;"
+              >
+                Cotizar con el bot
+              </a>
+            </article>
+
+            <!-- AGENCY -->
+            <article class="tilt-card plan-card reveal" data-tilt style="--delay: 180ms;">
+              <div class="plan-top">
+                <span class="plan-kicker">Escala y equipos</span>
+              </div>
+              <h3 class="plan-title">Agency</h3>
+              <p>Para agencias, equipos comerciales o empresas con múltiples canales, asesores y alto volumen de conversación.</p>
+              <div class="plan-quote-note">Arquitectura y cuota a medida vía bot</div>
+              <ul class="plan-features">
+                <li><span class="chk">✓</span><span>Todo lo incluido en Growth · Llave en Mano</span></li>
+                <li><span class="chk">✓</span><span>Múltiples canales, asistentes y equipo con roles RBAC</span></li>
+                <li><span class="chk">✓</span><span>Inventario, órdenes, exportación CSV y atribución de Ads</span></li>
+                <li><span class="chk">✓</span><span>Webhook dedicado BYO Meta App o integración a medida</span></li>
+                <li><span class="chk">✓</span><span>Acompañamiento prioritario dedicado para tu operación</span></li>
+              </ul>
+              <a
+                href="https://wa.me/5214425373030?text=Hola%2C%20me%20interesa%20cotizar%20el%20plan%20Agency%20de%20Algorithm%20Growth%20OS%20para%20mi%20equipo."
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn btn-ghost"
+                style="width:100%;"
+              >
+                Cotizar con el bot
+              </a>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- CIERRE / CTA DEMO EN VIVO -->
+      <section style="padding-top: 28px;">
+        <div class="container">
+          <div class="cta-box reveal">
+            <span class="badge-crimson">Prueba real en menos de 10 segundos</span>
+            <h2>Comprueba cómo responde nuestro agente en tu propio WhatsApp</h2>
+            <p>
+              Haz clic abajo y envía la palabra <span class="demo-keyword">DEMO</span>. Nuestro asistente te atenderá en vivo para que veas la velocidad, calidad de respuesta y flujo comercial de primera mano.
+            </p>
+            <div style="display:flex;justify-content:center;gap:14px;flex-wrap:wrap;">
+              <a
+                href="https://wa.me/5214425373030?text=DEMO"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn btn-cyan btn-lg"
+              >
+                Enviar "DEMO" por WhatsApp ahora
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- FOOTER -->
+    <footer>
+      <div class="container footer-inner">
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+          <img src="assets/logo-dark.png" alt="Algorithm Soluciones" style="height:26px;width:auto;opacity:0.92;" />
+          <span>Soluciones tecnológicas para tu negocio · <strong style="color:var(--text);">algorithmsoluciones.com</strong></span>
+        </div>
+        <div class="footer-links">
+          <a href="https://wa.me/5214425373030?text=DEMO" target="_blank" rel="noopener noreferrer">WhatsApp +52 1 442 537 3030</a>
+          <a href="/privacidad">Privacidad</a>
+          <a href="/terminos">Términos</a>
+          <a href="/eliminacion-de-datos">Eliminación de datos</a>
+          <a href="/login">Panel clientes</a>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <!-- BOTÓN FLOTANTE WHATSAPP SIEMPRE VISIBLE -->
+  <a
+    href="https://wa.me/5214425373030?text=DEMO"
+    target="_blank"
+    rel="noopener noreferrer"
+    class="wa-fab"
+    aria-label="Escribe DEMO en WhatsApp para probar el agente en vivo"
+  >
+    <svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20.52 3.48A11.86 11.86 0 0 0 12.05 0C5.5 0 .16 5.33.16 11.89c0 2.1.55 4.14 1.59 5.95L0 24l6.33-1.66a11.87 11.87 0 0 0 5.71 1.46h.01c6.55 0 11.89-5.34 11.89-11.9 0-3.18-1.24-6.16-3.42-8.42zm-8.47 18.3h-.01a9.87 9.87 0 0 1-5.03-1.38l-.36-.21-3.76.99 1-3.66-.24-.38a9.84 9.84 0 0 1-1.51-5.25c0-5.44 4.43-9.87 9.88-9.87 2.64 0 5.12 1.03 6.98 2.9a9.8 9.8 0 0 1 2.89 6.98c0 5.45-4.43 9.88-9.84 9.88zm5.42-7.4c-.3-.15-1.76-.87-2.03-.97-.27-.1-.47-.15-.67.15-.2.3-.77.97-.94 1.17-.17.2-.35.22-.65.07-.3-.15-1.25-.46-2.38-1.47-.88-.78-1.47-1.75-1.64-2.05-.17-.3-.02-.46.13-.61.13-.13.3-.35.45-.52.15-.17.2-.3.3-.5.1-.2.05-.37-.02-.52-.08-.15-.67-1.61-.92-2.21-.24-.58-.49-.5-.67-.51h-.57c-.2 0-.52.08-.8.37-.27.3-1.04 1.02-1.04 2.49s1.07 2.89 1.22 3.09c.15.2 2.1 3.21 5.09 4.5.71.31 1.27.49 1.7.63.72.23 1.37.2 1.88.12.57-.08 1.76-.72 2.01-1.41.25-.7.25-1.29.17-1.41-.07-.13-.27-.2-.57-.35z"/></svg>
+    <span>Escribe "DEMO" · Probar bot</span>
+  </a>
+
+  <script>
+    (function () {
+      var prefersReduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+      /* 1. Lightweight Luminous Circuit / Node Canvas (mobile-friendly) */
+      var canvas = document.getElementById("neuralBg");
+      if (canvas && !prefersReduced) {
+        var ctx = canvas.getContext("2d");
+        var nodes = [];
+        var w = 0, h = 0;
+        var isMobile = window.innerWidth < 768;
+        var count = isMobile ? 22 : 42;
+        var maxDist = isMobile ? 125 : 165;
+
+        function resize() {
+          w = canvas.width = window.innerWidth;
+          h = canvas.height = window.innerHeight;
+        }
+        resize();
+        window.addEventListener("resize", resize, { passive: true });
+
+        for (var i = 0; i < count; i++) {
+          nodes.push({
+            x: Math.random() * w,
+            y: Math.random() * h,
+            vx: (Math.random() - 0.5) * 0.35,
+            vy: (Math.random() - 0.5) * 0.35,
+            r: 1.4 + Math.random() * 1.6,
+            hue: i % 3 === 0 ? "0,246,255" : (i % 3 === 1 ? "43,127,255" : "123,44,191")
+          });
+        }
+
+        var lastTs = 0;
+        function draw(ts) {
+          requestAnimationFrame(draw);
+          if (ts - lastTs < 32) return; // cap ~30fps for zero battery drain on mobile
+          lastTs = ts;
+          ctx.clearRect(0, 0, w, h);
+          for (var i = 0; i < nodes.length; i++) {
+            var a = nodes[i];
+            a.x += a.vx; a.y += a.vy;
+            if (a.x < 0 || a.x > w) a.vx *= -1;
+            if (a.y < 0 || a.y > h) a.vy *= -1;
+
+            for (var j = i + 1; j < nodes.length; j++) {
+              var b = nodes[j];
+              var dx = a.x - b.x, dy = a.y - b.y;
+              var dist = Math.sqrt(dx * dx + dy * dy);
+              if (dist < maxDist) {
+                var alpha = (1 - dist / maxDist) * 0.22;
+                ctx.strokeStyle = "rgba(43, 127, 255, " + alpha.toFixed(3) + ")";
+                ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.moveTo(a.x, a.y);
+                ctx.lineTo(b.x, b.y);
+                ctx.stroke();
+              }
+            }
+
+            ctx.fillStyle = "rgba(" + a.hue + ", 0.72)";
+            ctx.beginPath();
+            ctx.arc(a.x, a.y, a.r, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        requestAnimationFrame(draw);
+      }
+
+      /* 2. Interactive 3D Tilt + Specular Glass Reflection (desktop pointer) */
+      if (!prefersReduced && window.matchMedia("(hover: hover)").matches) {
+        document.querySelectorAll("[data-tilt]").forEach(function (el) {
+          var isPhone = el.getAttribute("data-tilt") === "phone";
+          var maxDeg = isPhone ? 9 : 7;
+          el.addEventListener("mousemove", function (e) {
+            var rect = el.getBoundingClientRect();
+            var px = (e.clientX - rect.left) / rect.width;
+            var py = (e.clientY - rect.top) / rect.height;
+            var rx = (0.5 - py) * maxDeg * 2;
+            var ry = (px - 0.5) * maxDeg * 2;
+            el.style.setProperty("--mx", (px * 100).toFixed(1) + "%");
+            el.style.setProperty("--my", (py * 100).toFixed(1) + "%");
+            if (isPhone) el.classList.add("is-tilting");
+            el.style.transform = "perspective(1000px) rotateX(" + rx.toFixed(2) + "deg) rotateY(" + ry.toFixed(2) + "deg) translateY(-4px)";
+          });
+          el.addEventListener("mouseleave", function () {
+            if (isPhone) el.classList.remove("is-tilting");
+            el.style.transform = "";
+          });
+        });
+      }
+
+      /* 3. Smooth Scroll Reveal */
+      if ("IntersectionObserver" in window && !prefersReduced) {
+        var io = new IntersectionObserver(function (entries) {
+          entries.forEach(function (entry) {
+            if (entry.isIntersecting) {
+              entry.target.classList.add("is-visible");
+              io.unobserve(entry.target);
+            }
+          });
+        }, { threshold: 0.14 });
+        document.querySelectorAll(".reveal:not(.is-visible)").forEach(function (el) {
+          io.observe(el);
+        });
+      } else {
+        document.querySelectorAll(".reveal").forEach(function (el) {
+          el.classList.add("is-visible");
+        });
+      }
+
+      /* 4. Video Demo Controls (Clean Play + Sound Toggle) */
+      var video = document.getElementById("demoVideo");
+      var overlay = document.getElementById("videoPlayOverlay");
+      var btnPlay = document.getElementById("btnTogglePlay");
+      var btnMute = document.getElementById("btnToggleMute");
+      var playLbl = document.getElementById("playStateLabel");
+      var muteLbl = document.getElementById("muteStateLabel");
+
+      function syncVideoUi() {
+        if (!video) return;
+        var playing = !video.paused && !video.ended;
+        if (overlay) overlay.classList.toggle("hidden", playing);
+        if (playLbl) playLbl.textContent = playing ? "⏸ Pausar" : "▶ Reproducir";
+        if (muteLbl) muteLbl.textContent = video.muted ? "🔇 Silencio" : "🔊 Sonido";
+      }
+
+      function startWithSound() {
+        if (!video) return;
+        video.muted = false;
+        var p = video.play();
+        if (p && typeof p.catch === "function") {
+          p.catch(function () {
+            video.muted = true;
+            video.play().catch(function () {});
+            syncVideoUi();
+          });
+        }
+        syncVideoUi();
+      }
+
+      if (overlay) overlay.addEventListener("click", startWithSound);
+      if (btnPlay) {
+        btnPlay.addEventListener("click", function () {
+          if (!video) return;
+          if (video.paused) startWithSound();
+          else { video.pause(); syncVideoUi(); }
+        });
+      }
+      if (btnMute) {
+        btnMute.addEventListener("click", function () {
+          if (!video) return;
+          video.muted = !video.muted;
+          syncVideoUi();
+        });
+      }
+      if (video) {
+        video.addEventListener("play", syncVideoUi);
+        video.addEventListener("pause", syncVideoUi);
+        video.addEventListener("volumechange", syncVideoUi);
+        syncVideoUi();
+      }
+    })();
+  </script>
+</body>
+</html>

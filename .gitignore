@@ -15,14 +15,10 @@ venv/
 *.egg-info/
 .pytest_cache/
 
-# Heavy intermediate demo renders (keep demo_comercial_final.mp4, demo_vertical_ads_9x16.mp4, guion_demo.md & screenshots/)
+# Heavy intermediate demo renders & isolated Remotion workspace
 .tmp_demo_studio/
-demo_output/demo_completo.mp4
-demo_output/demo_vertical_ads_4K_9x16.mp4
-demo_output/capcut_assets/
-demo_output/capcut_assets_vertical/
-demo_output/qa_frames/
-demo_output/*.webm
+demo_studio/node_modules/
+demo_output/
 
 # Logs, DB dumps & local data
 *.log

@@ -22,6 +22,7 @@ services:
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./legal:/srv/legal:ro
+      - ./landing/growth:/srv/growth:ro
       - /var/log/caddy:/var/log/caddy
       - caddy_data:/data
       - caddy_config:/config
