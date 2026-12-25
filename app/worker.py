@@ -63,15 +63,19 @@ async def run_worker() -> None:
             if not job:
                 continue
             try:
+                expected_tid = job.get("expected_tenant_id")
                 if job.get("event_type") == "meta_lead_ad":
                     await process_meta_lead_ad_event(
-                        job["leadgen_id"], job.get("channel_account_id", "")
+                        job["leadgen_id"],
+                        job.get("channel_account_id", ""),
+                        expected_tenant_id=expected_tid,
                     )
                 elif job.get("event_type") == "whatsapp_echo":
                     await process_whatsapp_echo(
                         user_phone=job["user_phone"],
                         text=job["text"],
                         channel_account_id=job.get("channel_account_id"),
+                        expected_tenant_id=expected_tid,
                     )
                 else:
                     await process_incoming_message(
@@ -81,6 +85,7 @@ async def run_worker() -> None:
                         channel=job.get("channel", "whatsapp"),
                         channel_account_id=job.get("channel_account_id"),
                         media_type=job.get("media_type", ""),
+                        expected_tenant_id=expected_tid,
                     )
             except Exception as exc:
                 print(f"[WORKER JOB ERROR]: {exc}", flush=True)

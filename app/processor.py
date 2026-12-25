@@ -170,6 +170,7 @@ async def process_whatsapp_echo(
     user_phone: str,
     text: str,
     channel_account_id: Optional[str] = None,
+    expected_tenant_id: Optional[str] = None,
 ) -> bool:
     """Processes WhatsApp Coexistence echoes (messages sent from the business mobile app).
 
@@ -180,7 +181,13 @@ async def process_whatsapp_echo(
     if not clean_phone or not clean_text:
         return False
 
-    agent_cfg = await resolve_agent_for_webhook("whatsapp", channel_account_id)
+    agent_cfg = (
+        await resolve_agent_for_webhook(
+            "whatsapp", channel_account_id, expected_tenant_id=expected_tenant_id
+        )
+        if expected_tenant_id
+        else await resolve_agent_for_webhook("whatsapp", channel_account_id)
+    )
     if not agent_cfg:
         return False
 
@@ -226,13 +233,20 @@ async def process_incoming_message(
     agent_id_override: Optional[int] = None,
     attribution: Optional[dict] = None,
     media_type: str = "",
+    expected_tenant_id: Optional[str] = None,
 ) -> SupportDecision:
     if tenant_id_override and agent_id_override:
         agent_cfg = await get_agent_by_id(tenant_id_override, agent_id_override)
     elif tenant_id_override and channel == "web_widget":
         agent_cfg = await get_default_web_agent(tenant_id_override)
     else:
-        agent_cfg = await resolve_agent_for_webhook(channel, channel_account_id)
+        agent_cfg = (
+            await resolve_agent_for_webhook(
+                channel, channel_account_id, expected_tenant_id=expected_tenant_id
+            )
+            if expected_tenant_id
+            else await resolve_agent_for_webhook(channel, channel_account_id)
+        )
 
     if not agent_cfg:
         return SupportDecision(
@@ -475,12 +489,22 @@ async def process_incoming_message(
     return decision
 
 
-async def process_meta_lead_ad_event(leadgen_id: str, page_id: str) -> None:
-    agent_cfg = await resolve_agent_for_webhook("messenger", page_id)
+async def process_meta_lead_ad_event(
+    leadgen_id: str,
+    page_id: str,
+    expected_tenant_id: Optional[str] = None,
+) -> None:
+    agent_cfg = (
+        await resolve_agent_for_webhook(
+            "messenger", page_id, expected_tenant_id=expected_tenant_id
+        )
+        if expected_tenant_id
+        else await resolve_agent_for_webhook("messenger", page_id)
+    )
     if not agent_cfg:
         return
     tenant_id = agent_cfg["tenant_id"]
-    token = agent_cfg.get("access_token") or DEFAULT_WHATSAPP_TOKEN
+    token = agent_cfg.get("access_token") or ""
     details = await fetch_meta_lead_details(leadgen_id, token, _http_client)
 
     name = details["full_name"]

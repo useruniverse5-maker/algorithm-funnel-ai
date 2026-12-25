@@ -40,6 +40,7 @@ _FORBIDDEN_EMAIL_PATTERNS = (
     "pago aprobado",
     "api_key",
     "access_token",
+    "meta_app_secret",
     "secret_key",
     "password",
     "contraseña",

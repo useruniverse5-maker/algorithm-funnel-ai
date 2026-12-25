@@ -139,6 +139,7 @@ from app.database import (
     regenerate_webhook_lead_key,
     register_tenant_and_owner,
     register_user_session,
+    resolve_agent_for_webhook,
     revoke_invite,
     revoke_user_session,
     save_lead,
@@ -154,6 +155,7 @@ from app.database import (
     update_knowledge_doc,
     update_tenant_billing_and_region,
     update_tenant_email_branding,
+    update_tenant_meta_webhook_creds,
     update_tenant_settings,
     update_user_password,
     update_user_profile,
@@ -1371,7 +1373,19 @@ def _base_url(request: Request) -> str:
     return APP_BASE_URL if IS_PRODUCTION else str(request.base_url).rstrip("/")
 
 
-def verify_meta_signature(raw_body: bytes, signature_header: str | None) -> bool:
+def verify_meta_signature(
+    raw_body: bytes,
+    signature_header: str | None,
+    secret_override: str | None = None,
+) -> bool:
+    if secret_override is not None:
+        clean_secret = (secret_override or "").strip()
+        if not clean_secret:
+            return False
+        if not signature_header or not signature_header.startswith("sha256="):
+            return False
+        expected = hmac.new(clean_secret.encode(), raw_body, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(signature_header.split("=", 1)[1], expected)
     if not APP_SECRET:
         return (not IS_PRODUCTION) and ALLOW_INSECURE_WEBHOOK
     if not signature_header or not signature_header.startswith("sha256="):
@@ -3015,6 +3029,95 @@ async def verify_meta_webhook(
     raise HTTPException(status_code=403, detail="Invalid verification token")
 
 
+async def _dispatch_meta_webhook_events(
+    events: list[dict],
+    background_tasks: BackgroundTasks,
+    expected_tenant_id: str | None = None,
+    client_ip: str = "",
+) -> int:
+    processed = 0
+    for ev in events:
+        if expected_tenant_id:
+            ch_lookup = (
+                "messenger"
+                if ev.get("event_type") == "meta_lead_ad"
+                else ("whatsapp" if ev.get("event_type") == "whatsapp_echo" else ev.get("channel", "whatsapp"))
+            )
+            acct_id = str(ev.get("channel_account_id") or "").strip()
+            matched = await resolve_agent_for_webhook(
+                ch_lookup, acct_id, expected_tenant_id=expected_tenant_id
+            )
+            if not matched:
+                await log_security_event(
+                    "webhook.cross_tenant_account_ignored",
+                    tenant_id=expected_tenant_id,
+                    actor_type="webhook",
+                    entity_type="meta_webhook",
+                    ip_address=client_ip,
+                    details={"channel": ch_lookup, "channel_account_id": acct_id[:60]},
+                )
+                continue
+
+        if await is_duplicate_message(ev["message_id"]):
+            continue
+        processed += 1
+
+        if ev.get("event_type") == "meta_lead_ad":
+            lead_job = {
+                "event_type": "meta_lead_ad",
+                "leadgen_id": ev["leadgen_id"],
+                "channel_account_id": ev["channel_account_id"],
+            }
+            if expected_tenant_id:
+                lead_job["expected_tenant_id"] = expected_tenant_id
+            await enqueue_job(lead_job)
+        elif ev.get("event_type") == "whatsapp_echo":
+            echo_job = {
+                "event_type": "whatsapp_echo",
+                "channel": "whatsapp",
+                "channel_account_id": ev["channel_account_id"],
+                "user_phone": ev["user_phone"],
+                "text": ev["text"][:MAX_MESSAGE_CHARS],
+            }
+            if expected_tenant_id:
+                echo_job["expected_tenant_id"] = expected_tenant_id
+            if not await enqueue_job(echo_job):
+                background_tasks.add_task(
+                    process_whatsapp_echo,
+                    ev["user_phone"],
+                    ev["text"][:MAX_MESSAGE_CHARS],
+                    ev["channel_account_id"],
+                    expected_tenant_id,
+                )
+        else:
+            job = {
+                "event_type": "chat_message",
+                "channel": ev["channel"],
+                "channel_account_id": ev["channel_account_id"],
+                "sender_id": ev["sender_id"],
+                "sender_name": ev["sender_name"],
+                "text": ev["text"][:MAX_MESSAGE_CHARS],
+                "media_type": ev.get("media_type", ""),
+            }
+            if expected_tenant_id:
+                job["expected_tenant_id"] = expected_tenant_id
+            if not await enqueue_job(job):
+                background_tasks.add_task(
+                    process_incoming_message,
+                    ev["sender_id"],
+                    ev["sender_name"],
+                    ev["text"][:MAX_MESSAGE_CHARS],
+                    ev["channel"],
+                    ev["channel_account_id"],
+                    None,
+                    None,
+                    None,
+                    ev.get("media_type", ""),
+                    expected_tenant_id,
+                )
+    return processed
+
+
 @app.post("/webhook")
 async def unified_meta_webhook(
     request: Request,
@@ -3040,56 +3143,77 @@ async def unified_meta_webhook(
 
     payload = await request.json()
     events = parse_meta_webhook(payload)
-    for ev in events:
-        if await is_duplicate_message(ev["message_id"]):
-            continue
-        if ev.get("event_type") == "meta_lead_ad":
-            await enqueue_job(
-                {
-                    "event_type": "meta_lead_ad",
-                    "leadgen_id": ev["leadgen_id"],
-                    "channel_account_id": ev["channel_account_id"],
-                }
-            )
-        elif ev.get("event_type") == "whatsapp_echo":
-            echo_job = {
-                "event_type": "whatsapp_echo",
-                "channel": "whatsapp",
-                "channel_account_id": ev["channel_account_id"],
-                "user_phone": ev["user_phone"],
-                "text": ev["text"][:MAX_MESSAGE_CHARS],
-            }
-            if not await enqueue_job(echo_job):
-                background_tasks.add_task(
-                    process_whatsapp_echo,
-                    ev["user_phone"],
-                    ev["text"][:MAX_MESSAGE_CHARS],
-                    ev["channel_account_id"],
-                )
-        else:
-            job = {
-                "event_type": "chat_message",
-                "channel": ev["channel"],
-                "channel_account_id": ev["channel_account_id"],
-                "sender_id": ev["sender_id"],
-                "sender_name": ev["sender_name"],
-                "text": ev["text"][:MAX_MESSAGE_CHARS],
-                "media_type": ev.get("media_type", ""),
-            }
-            if not await enqueue_job(job):
-                background_tasks.add_task(
-                    process_incoming_message,
-                    ev["sender_id"],
-                    ev["sender_name"],
-                    ev["text"][:MAX_MESSAGE_CHARS],
-                    ev["channel"],
-                    ev["channel_account_id"],
-                    None,
-                    None,
-                    None,
-                    ev.get("media_type", ""),
-                )
+    await _dispatch_meta_webhook_events(events, background_tasks, expected_tenant_id=None, client_ip=client_ip)
     return {"status": "accepted", "events_processed": len(events)}
+
+
+@app.get("/webhook/{tenant_id}")
+async def verify_tenant_meta_webhook(
+    tenant_id: str,
+    request: Request,
+    hub_mode: str | None = Query(None, alias="hub.mode"),
+    hub_challenge: str | None = Query(None, alias="hub.challenge"),
+    hub_verify_token: str | None = Query(None, alias="hub.verify_token"),
+):
+    client_ip = _get_client_ip(request)
+    ok_rl, _ = await check_rate_limit(
+        f"wh:meta_verify:{tenant_id}:{client_ip}", max_requests=30, window_seconds=60
+    )
+    if not ok_rl:
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+    tenant = await get_tenant_by_id(tenant_id.strip())
+    expected_tok = (tenant.get("webhook_verify_token") or "").strip() if tenant else ""
+    if (
+        hub_mode == "subscribe"
+        and expected_tok
+        and hub_verify_token
+        and secrets.compare_digest(hub_verify_token, expected_tok)
+    ):
+        return int(hub_challenge) if hub_challenge and hub_challenge.isdigit() else hub_challenge
+    raise HTTPException(status_code=403, detail="Invalid verification token")
+
+
+@app.post("/webhook/{tenant_id}")
+async def tenant_meta_webhook(
+    tenant_id: str,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    x_hub_signature_256: str | None = Header(None),
+):
+    clean_tid = tenant_id.strip()
+    client_ip = _get_client_ip(request)
+    ok_rl, _ = await check_rate_limit(
+        f"wh:meta:{clean_tid}:{client_ip}", max_requests=120, window_seconds=60
+    )
+    if not ok_rl:
+        raise HTTPException(status_code=429, detail="Webhook rate limit exceeded")
+    raw_body = await request.body()
+    if len(raw_body) > 250_000:
+        raise HTTPException(status_code=413, detail="Payload too large")
+
+    tenant = await get_tenant_by_id(clean_tid)
+    tenant_secret = (tenant.get("meta_app_secret") or "").strip() if tenant else ""
+    if not verify_meta_signature(raw_body, x_hub_signature_256, secret_override=tenant_secret):
+        await log_security_event(
+            "webhook.invalid_signature",
+            tenant_id=clean_tid if tenant else "",
+            actor_type="webhook",
+            entity_type="meta_webhook_tenant",
+            ip_address=client_ip,
+            details={
+                "path": f"/webhook/{clean_tid}",
+                "tenant_found": bool(tenant),
+                "has_signature_header": bool(x_hub_signature_256),
+            },
+        )
+        raise HTTPException(status_code=401, detail="Invalid HMAC signature")
+
+    payload = await request.json()
+    events = parse_meta_webhook(payload)
+    processed = await _dispatch_meta_webhook_events(
+        events, background_tasks, expected_tenant_id=clean_tid, client_ip=client_ip
+    )
+    return {"status": "accepted", "tenant_id": clean_tid, "events_processed": processed}
 
 
 @app.post("/webhooks/shopify/{tenant_id}")
@@ -4970,6 +5094,38 @@ async def agents_page(
       </form>
     </details>
 
+    <details class="card" style="padding:14px 18px;">
+      <summary style="cursor:pointer;font-weight:700;font-size:13.5px;color:var(--muted);">Avanzado: Webhook propio de Meta (solo si usas tu propia Meta App independiente)</summary>
+      <div style="margin-top:12px;font-size:13px;color:var(--muted);line-height:1.55;">
+        <p style="margin:0 0 10px;">
+          Si conectas tu WhatsApp bajo nuestra app oficial de Algorithm Soluciones, no necesitas configurar nada aquí.
+          Si administras tu <strong>propia Meta App</strong> en Meta for Developers, usa esta URL de Callback dedicada y guarda tu <strong>App Secret</strong> (cifrado) y <strong>Verify Token</strong>:
+        </p>
+        <div style="padding:10px 12px;background:var(--card-2);border:1px solid var(--border);border-radius:8px;margin-bottom:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;color:var(--text);word-break:break-all;">
+          {(APP_BASE_URL or "https://panel.algorithmsoluciones.com").rstrip("/")}/webhook/{html.escape(tenant["tenant_id"])}
+        </div>
+        <form method="post" action="/agents/meta-webhook" style="display:flex;flex-direction:column;gap:10px;">
+          <div style="display:flex;gap:10px;flex-wrap:wrap;">
+            <div style="flex:1;min-width:240px;">
+              <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Meta App Secret propio (cifrado)</label>
+              <input class="input" type="password" name="meta_app_secret" autocomplete="new-password" placeholder="{'Guardado y cifrado (dejar vacío para conservar)' if tenant.get('meta_app_secret') else 'Pega aquí el App Secret de tu Meta App'}">
+            </div>
+            <div style="flex:1;min-width:240px;">
+              <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Webhook Verify Token</label>
+              <input class="input" name="webhook_verify_token" value="{html.escape(tenant.get('webhook_verify_token') or '', quote=True)}" placeholder="Se genera automáticamente si lo dejas vacío" maxlength="120">
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <button type="submit" class="btn btn-primary" {'data-paywall-lock="configurar webhook propio de Meta"' if not is_active_sub else ''}>Guardar Webhook Meta</button>
+            <button type="submit" name="rotate_verify_token" value="1" class="btn btn-ghost" {'data-paywall-lock="rotar Verify Token de Meta"' if not is_active_sub else ''}>Generar / Rotar Verify Token</button>
+            <span class="badge" style="background:{'var(--brand-soft)' if tenant.get('meta_app_secret') else 'var(--surface-2)'};color:{'var(--brand)' if tenant.get('meta_app_secret') else 'var(--muted)'};">
+              {'App Secret cifrado activo' if tenant.get('meta_app_secret') else 'Sin App Secret propio (usando webhook global)'}
+            </span>
+          </div>
+        </form>
+      </div>
+    </details>
+
     {cards or "<div class='card' style='text-align:center;padding:30px 20px;color:var(--muted);font-size:13.5px;'>Aún no tienes canales conectados. Haz clic en <strong>Conectar WhatsApp</strong> arriba o solicita nuestra Configuración Inicial Llave en Mano.</div>"}
     <script>
       (function() {{
@@ -4983,6 +5139,46 @@ async def agents_page(
     {agents_js}
     """
     return _shell(tenant, "agents", "Canales y Asistentes", body)
+
+
+@app.post("/agents/meta-webhook")
+async def agents_meta_webhook_update(
+    request: Request,
+    meta_app_secret: str = Form(""),
+    webhook_verify_token: str = Form(""),
+    rotate_verify_token: str = Form(""),
+    tenant: dict = Depends(require_permission("agents.manage")),
+):
+    verify_same_origin(request)
+    if not has_active_subscription(tenant):
+        raise SubscriptionRequiredError(tenant, "configurar un webhook propio de Meta")
+    res = await update_tenant_meta_webhook_creds(
+        tenant_id=tenant["tenant_id"],
+        meta_app_secret=meta_app_secret,
+        webhook_verify_token=webhook_verify_token,
+        rotate_verify_token=bool(rotate_verify_token),
+    )
+    await log_audit_event(
+        tenant["tenant_id"],
+        "agents.meta_webhook_updated",
+        "user",
+        str(tenant["user_id"]),
+        tenant["user_email"],
+        "tenant",
+        tenant["tenant_id"],
+        _get_client_ip(request),
+        after_data={
+            "has_meta_app_secret": bool(res.get("has_meta_app_secret")),
+            "verify_token_rotated": bool(rotate_verify_token),
+            "verify_token_configured": bool(res.get("webhook_verify_token")),
+        },
+    )
+    msg = (
+        "Verify+Token+rotado+correctamente"
+        if rotate_verify_token
+        else "Credenciales+de+Webhook+Meta+guardadas"
+    )
+    return RedirectResponse(url=f"/agents?saved={msg}", status_code=303)
 
 
 @app.post("/agents/create")

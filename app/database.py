@@ -128,6 +128,8 @@ async def init_db() -> None:
                         ALTER TABLE tenants ADD COLUMN IF NOT EXISTS monthly_quota_override INTEGER;
                         ALTER TABLE tenants ADD COLUMN IF NOT EXISTS allowed_widget_origins TEXT NOT NULL DEFAULT '';
                         ALTER TABLE tenants ADD COLUMN IF NOT EXISTS quota_alert_sent_month TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS encrypted_meta_app_secret TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS webhook_verify_token TEXT NOT NULL DEFAULT '';
 
                         UPDATE tenants
                         SET webhook_lead_key = md5(random()::text || clock_timestamp()::text || tenant_id)
@@ -876,6 +878,7 @@ async def get_tenant_by_id(tenant_id: str) -> Optional[dict]:
         data["shopify_webhook_secret"] = decrypt_secret(data.get("encrypted_shopify_secret", ""))
         data["smtp_password"] = decrypt_secret(data.get("encrypted_smtp_pass", ""))
         data["twilio_auth_token"] = decrypt_secret(data.get("encrypted_twilio_token", ""))
+        data["meta_app_secret"] = decrypt_secret(data.get("encrypted_meta_app_secret", ""))
         return data
 
 
@@ -1032,6 +1035,14 @@ async def list_all_tenants_for_superadmin() -> list[dict]:
                 t.vip_setup_tier,
                 t.vip_setup_notes,
                 t.monthly_quota_override,
+                t.webhook_verify_token,
+                (t.encrypted_meta_app_secret <> '') AS has_meta_app_secret,
+                wa.id AS wa_agent_id,
+                COALESCE(wa.agent_name, '') AS wa_agent_name,
+                COALESCE(wa.channel_account_id, '') AS wa_phone_id,
+                COALESCE(wa.waba_id, '') AS wa_waba_id,
+                COALESCE(wa.encrypted_token <> '', FALSE) AS wa_has_token,
+                COALESCE(wa.system_instructions, '') AS wa_instructions,
                 to_char(t.created_at, 'DD/MM/YYYY') AS created_label,
                 COALESCE((
                     SELECT u.email FROM users u
@@ -1048,6 +1059,13 @@ async def list_all_tenants_for_superadmin() -> list[dict]:
                       AND date_trunc('month', m.created_at) = date_trunc('month', NOW())
                 ), 0) AS monthly_ai_used
             FROM tenants t
+            LEFT JOIN LATERAL (
+                SELECT a.id, a.agent_name, a.channel_account_id, a.waba_id, a.encrypted_token, a.system_instructions
+                FROM agents a
+                WHERE a.tenant_id = t.tenant_id AND a.channel = 'whatsapp'
+                ORDER BY a.is_active DESC, a.id ASC
+                LIMIT 1
+            ) wa ON TRUE
             ORDER BY t.created_at DESC;
             """
         )
@@ -1363,11 +1381,33 @@ async def get_agent_by_id(tenant_id: str, agent_id: int) -> Optional[dict]:
         return d
 
 
-async def resolve_agent_for_webhook(channel: str, channel_account_id: Optional[str]) -> Optional[dict]:
+async def resolve_agent_for_webhook(
+    channel: str,
+    channel_account_id: Optional[str],
+    expected_tenant_id: Optional[str] = None,
+) -> Optional[dict]:
     clean_acct = str(channel_account_id or "").strip()
+    clean_expected = str(expected_tenant_id or "").strip()
     async with _pool.acquire() as conn:
         row = None
-        if clean_acct:
+        if clean_expected:
+            # Per-tenant webhook (/webhook/{tenant_id}): strictly require explicit channel_account_id
+            # owned by expected_tenant_id; never cross tenant boundaries or fall back to default.
+            if not clean_acct:
+                return None
+            row = await conn.fetchrow(
+                """
+                SELECT * FROM agents
+                WHERE tenant_id = $1 AND channel = $2 AND channel_account_id = $3 AND is_active = TRUE
+                LIMIT 1;
+                """,
+                clean_expected,
+                channel,
+                clean_acct,
+            )
+            if not row:
+                return None
+        elif clean_acct:
             row = await conn.fetchrow(
                 """
                 SELECT * FROM agents
@@ -1395,6 +1435,136 @@ async def resolve_agent_for_webhook(channel: str, channel_account_id: Optional[s
         d = dict(row)
         d["access_token"] = decrypt_secret(d.get("encrypted_token", ""))
         return d
+
+
+async def update_tenant_meta_webhook_creds(
+    tenant_id: str,
+    meta_app_secret: str = "",
+    webhook_verify_token: str = "",
+    rotate_verify_token: bool = False,
+) -> dict:
+    """Stores per-tenant encrypted Meta App Secret and Webhook Verify Token for BYO Meta App webhooks."""
+    clean_secret = (meta_app_secret or "").strip()
+    clean_verify = (webhook_verify_token or "").strip()[:120]
+    async with _pool.acquire() as conn:
+        cur = await conn.fetchrow(
+            "SELECT encrypted_meta_app_secret, webhook_verify_token FROM tenants WHERE tenant_id = $1;",
+            tenant_id,
+        )
+        if not cur:
+            return {"webhook_verify_token": "", "has_meta_app_secret": False}
+        new_enc_secret = encrypt_secret(clean_secret) if clean_secret else (cur["encrypted_meta_app_secret"] or "")
+        if rotate_verify_token:
+            new_verify = "alg_wh_" + secrets.token_urlsafe(24)
+        elif clean_verify:
+            new_verify = clean_verify
+        elif (cur["webhook_verify_token"] or "").strip():
+            new_verify = cur["webhook_verify_token"]
+        elif new_enc_secret:
+            new_verify = "alg_wh_" + secrets.token_urlsafe(24)
+        else:
+            new_verify = ""
+
+        await conn.execute(
+            """
+            UPDATE tenants
+            SET encrypted_meta_app_secret = $2,
+                webhook_verify_token = $3
+            WHERE tenant_id = $1;
+            """,
+            tenant_id,
+            new_enc_secret,
+            new_verify,
+        )
+        return {
+            "webhook_verify_token": new_verify,
+            "has_meta_app_secret": bool(new_enc_secret),
+        }
+
+
+async def upsert_tenant_whatsapp_agent(
+    tenant_id: str,
+    agent_name: str,
+    channel_account_id: str,
+    waba_id: str,
+    access_token: str,
+    system_instructions: str,
+) -> tuple[int, str]:
+    """Creates or updates the primary WhatsApp Business agent for a tenant (preserves token if blank)."""
+    clean_name = (agent_name or "").strip()[:80] or "Asistente WhatsApp"
+    clean_phone = (channel_account_id or "").strip()[:60]
+    clean_waba = (waba_id or "").strip()[:60]
+    clean_tok = (access_token or "").strip()
+    clean_instr = (system_instructions or "").strip()[:2000] or (
+        "Atiende con amabilidad, responde dudas con la base de conocimiento y califica prospectos."
+    )
+    async with _pool.acquire() as conn:
+        existing = await conn.fetchrow(
+            """
+            SELECT id FROM agents
+            WHERE tenant_id = $1 AND channel = 'whatsapp'
+            ORDER BY is_active DESC, id ASC
+            LIMIT 1;
+            """,
+            tenant_id,
+        )
+        if existing:
+            aid = int(existing["id"])
+            if clean_tok:
+                await conn.execute(
+                    """
+                    UPDATE agents
+                    SET agent_name = $3,
+                        channel_account_id = $4,
+                        waba_id = $5,
+                        encrypted_token = $6,
+                        system_instructions = $7,
+                        is_active = TRUE
+                    WHERE tenant_id = $1 AND id = $2;
+                    """,
+                    tenant_id,
+                    aid,
+                    clean_name,
+                    clean_phone,
+                    clean_waba,
+                    encrypt_secret(clean_tok),
+                    clean_instr,
+                )
+            else:
+                await conn.execute(
+                    """
+                    UPDATE agents
+                    SET agent_name = $3,
+                        channel_account_id = $4,
+                        waba_id = $5,
+                        system_instructions = $6,
+                        is_active = TRUE
+                    WHERE tenant_id = $1 AND id = $2;
+                    """,
+                    tenant_id,
+                    aid,
+                    clean_name,
+                    clean_phone,
+                    clean_waba,
+                    clean_instr,
+                )
+            return aid, "updated"
+        new_id = await conn.fetchval(
+            """
+            INSERT INTO agents (
+                tenant_id, agent_name, channel, channel_account_id, waba_id,
+                encrypted_token, system_instructions, is_active
+            ) VALUES ($1, $2, 'whatsapp', $3, $4, $5, $6, TRUE)
+            RETURNING id;
+            """,
+            tenant_id,
+            clean_name,
+            clean_phone,
+            clean_waba,
+            encrypt_secret(clean_tok),
+            clean_instr,
+        )
+        return int(new_id), "created"
 
 
 async def get_default_web_agent(tenant_id: str) -> Optional[dict]:

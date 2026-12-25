@@ -1,7 +1,9 @@
 import html
 from urllib.parse import quote
+import asyncpg
 from fastapi import APIRouter, Depends, Form, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
+from app.auth_helpers import validate_strong_password
 from app.billing import (
     VIP_SETUP_TIERS,
     build_sales_whatsapp_url,
@@ -10,7 +12,9 @@ from app.billing import (
     normalize_vip_tier,
     resolve_vip_setup_price_id,
 )
+from app.channels import sanitize_waba_id
 from app.config import (
+    APP_BASE_URL,
     SALES_CONTACT_EMAIL,
     SALES_WHATSAPP_DISPLAY,
 )
@@ -33,11 +37,17 @@ from app.core.quotas import (
 from app.core.security_audit_engine import run_security_audit
 from app.database import (
     complete_tenant_onboarding,
+    get_tenant_by_id,
+    get_user_by_email,
     list_all_tenants_for_superadmin,
     list_recent_security_alerts,
     list_security_audit_reports,
+    register_tenant_and_owner,
     superadmin_update_tenant,
+    update_tenant_billing_and_region,
+    update_tenant_meta_webhook_creds,
     update_tenant_vip_setup,
+    upsert_tenant_whatsapp_agent,
 )
 from app.email_service import send_commercial_email
 from app.ui import (
@@ -683,6 +693,11 @@ async def superadmin_panel_page(
         sel = " selected" if (cur or "").lower() == val else ""
         return f'<option value="{val}"{sel}>{html.escape(lbl)}</option>'
 
+    base_public_url = (APP_BASE_URL or "https://panel.algorithmsoluciones.com").rstrip("/")
+    tz_select_opts = "".join(
+        f'<option value="{tz}">{html.escape(lbl)}</option>' for tz, lbl in TIMEZONE_OPTIONS
+    )
+
     table_rows = ""
     for r in rows:
         tid = r["tenant_id"]
@@ -693,10 +708,39 @@ async def superadmin_panel_page(
         ob_ok = bool(r.get("onboarding_completed"))
         quota_v = str(r.get("monthly_quota_override") or "")
         notes_v = r.get("vip_setup_notes") or ""
+        wa_name = r.get("wa_agent_name") or "Asistente WhatsApp"
+        wa_phone = r.get("wa_phone_id") or ""
+        wa_waba = r.get("wa_waba_id") or ""
+        wa_has_tok = bool(r.get("wa_has_token"))
+        wa_instr = r.get("wa_instructions") or ""
+        wh_verify = r.get("webhook_verify_token") or ""
+        has_wh_secret = bool(r.get("has_meta_app_secret"))
+        tenant_wh_url = f"{base_public_url}/webhook/{tid}"
+
         ob_badge = (
             '<span class="badge" style="background:var(--brand-soft);color:var(--brand);">Completado</span>'
             if ob_ok
             else '<span class="badge" style="background:var(--warning-soft);color:var(--warning);">Pendiente</span>'
+        )
+        wa_badge = (
+            '<span class="badge" style="background:var(--brand-soft);color:var(--brand);">WA listo</span>'
+            if (wa_phone and wa_has_tok)
+            else '<span class="badge" style="background:var(--surface-2);color:var(--muted);">WA pendiente</span>'
+        )
+        wh_badge = (
+            '<span class="badge" style="background:var(--brand-soft);color:var(--brand);">Webhook BYO activo</span>'
+            if (has_wh_secret and wh_verify)
+            else '<span class="badge" style="background:var(--surface-2);color:var(--muted);">Webhook global</span>'
+        )
+        wa_tok_ph = (
+            "Token guardado y cifrado (dejar vacío para conservar)"
+            if wa_has_tok
+            else "Access Token permanente de WhatsApp Cloud API"
+        )
+        wh_sec_ph = (
+            "App Secret guardado y cifrado (vacío para conservar)"
+            if has_wh_secret
+            else "Meta App Secret propio del cliente (solo BYO Meta App)"
         )
         table_rows += f"""
         <tr>
@@ -706,7 +750,7 @@ async def superadmin_panel_page(
             <div style="font-size:11px;color:var(--muted-2);">{html.escape(tid)} · {html.escape(r.get('contact_phone') or 'Sin tel')} · {html.escape(r.get('created_label') or '')}</div>
           </td>
           <td>
-            {ob_badge}
+            <div style="display:flex;gap:4px;flex-wrap:wrap;">{ob_badge}{wa_badge}{wh_badge}</div>
             <div style="font-size:11.5px;color:var(--muted);margin-top:4px;" class="tabular">
               IA mes: <strong>{int(r.get('monthly_ai_used') or 0)}</strong> · Canales: <strong>{int(r.get('configured_channels') or 0)}</strong> · Usuarios: <strong>{int(r.get('seats_count') or 0)}</strong>
             </div>
@@ -745,6 +789,32 @@ async def superadmin_panel_page(
               </label>
               <button type="submit" class="btn btn-primary" style="padding:6px 12px;min-height:34px;font-size:12px;">Guardar</button>
             </form>
+            <details style="margin-top:8px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--card-2);">
+              <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--brand);">Configurar WhatsApp y Webhook propio</summary>
+              <form method="post" action="/superadmin/tenant/whatsapp" style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
+                <input type="hidden" name="target_tenant_id" value="{html.escape(tid, quote=True)}">
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:6px;">
+                  <input class="input" name="wa_agent_name" value="{html.escape(wa_name, quote=True)}" placeholder="Nombre asistente WA" maxlength="80" style="padding:6px 8px;font-size:12px;">
+                  <input class="input" name="wa_phone_id" value="{html.escape(wa_phone, quote=True)}" placeholder="Phone Number ID" maxlength="60" style="padding:6px 8px;font-size:12px;">
+                  <input class="input" name="wa_waba_id" value="{html.escape(wa_waba, quote=True)}" placeholder="WABA ID (numérico)" maxlength="60" inputmode="numeric" style="padding:6px 8px;font-size:12px;">
+                </div>
+                <input class="input" type="password" name="wa_access_token" autocomplete="new-password" placeholder="{html.escape(wa_tok_ph, quote=True)}" style="padding:6px 8px;font-size:12px;">
+                <textarea class="textarea" name="wa_system_instructions" rows="2" maxlength="2000" placeholder="Instrucciones comerciales del asistente WhatsApp..." style="font-size:12px;">{html.escape(wa_instr)}</textarea>
+                <div style="border-top:1px dashed var(--border);padding-top:8px;font-size:11.5px;color:var(--muted);">
+                  <div><strong>Webhook BYO Meta App (opcional):</strong> <code>{html.escape(tenant_wh_url)}</code></div>
+                  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:6px;margin-top:6px;">
+                    <input class="input" type="password" name="meta_app_secret" autocomplete="new-password" placeholder="{html.escape(wh_sec_ph, quote=True)}" style="padding:6px 8px;font-size:12px;">
+                    <input class="input" name="webhook_verify_token" value="{html.escape(wh_verify, quote=True)}" placeholder="Verify Token (se autogenera si vacío)" maxlength="120" style="padding:6px 8px;font-size:12px;">
+                  </div>
+                  <label style="display:inline-flex;align-items:center;gap:5px;margin-top:6px;">
+                    <input type="checkbox" name="rotate_verify_token" value="1"> Rotar Verify Token automáticamente
+                  </label>
+                </div>
+                <div>
+                  <button type="submit" class="btn btn-primary" style="padding:6px 12px;min-height:32px;font-size:12px;">Guardar credenciales WhatsApp</button>
+                </div>
+              </form>
+            </details>
           </td>
         </tr>
         """
@@ -753,7 +823,7 @@ async def superadmin_panel_page(
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
       <div>
         <h1 style="margin:0;font-size:24px;">Control Superadmin — Algorithm Growth OS</h1>
-        <p style="margin:4px 0 0;color:var(--muted);font-size:13.5px;">Activa planes manualmente (transferencia / SPEI), asigna niveles de implementación inicial y audita la seguridad de toda la plataforma.</p>
+        <p style="margin:4px 0 0;color:var(--muted);font-size:13.5px;">Da de alta clientes nuevos llave en mano, activa planes manualmente, configura credenciales WhatsApp por tenant y audita la seguridad.</p>
       </div>
       <span class="role-pill role-super" style="font-size:12px;padding:4px 12px;">Superadmin: {html.escape(tenant['user_email'])}</span>
     </div>
@@ -766,6 +836,81 @@ async def superadmin_panel_page(
       <div class="kpi-card"><div class="kpi-lbl">Implementaciones VIP</div><div class="kpi-val" style="color:var(--info);">{vip_paid}</div></div>
       <div class="kpi-card"><div class="kpi-lbl">Respuestas IA este mes</div><div class="kpi-val">{total_ai}</div></div>
     </div>
+
+    <details class="card" style="margin-bottom:16px;border-color:var(--brand-border);">
+      <summary style="cursor:pointer;font-weight:700;font-size:15px;color:var(--heading);">+ Dar de alta nueva empresa (Tenant + Dueño + WhatsApp)</summary>
+      <form method="post" action="/superadmin/tenant/create" style="display:flex;flex-direction:column;gap:12px;margin-top:14px;">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;">
+          <div>
+            <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Nombre de la empresa *</label>
+            <input class="input" name="company_name" placeholder="Ej. Clínica Aura" required minlength="2" maxlength="80">
+          </div>
+          <div>
+            <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Nombre completo del dueño *</label>
+            <input class="input" name="owner_name" placeholder="Ej. Ana López" required maxlength="80">
+          </div>
+          <div>
+            <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Correo del dueño *</label>
+            <input class="input" type="email" name="owner_email" placeholder="dueno@empresa.com" required maxlength="160">
+          </div>
+          <div>
+            <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Contraseña inicial segura *</label>
+            <input class="input" type="password" name="owner_password" autocomplete="new-password" placeholder="Mín. 8 chars, mayús, núm y símbolo" required minlength="8">
+          </div>
+          <div>
+            <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Plan SaaS</label>
+            <select name="plan_tier" class="select">
+              <option value="growth" selected>Growth</option>
+              <option value="starter">Starter</option>
+              <option value="agency">Agency / Scale</option>
+              <option value="none">Sin plan</option>
+            </select>
+          </div>
+          <div>
+            <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Estado suscripción</label>
+            <select name="subscription_status" class="select">
+              <option value="active" selected>Activa</option>
+              <option value="inactive">Inactiva</option>
+            </select>
+          </div>
+          <div>
+            <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Moneda</label>
+            <select name="currency" class="select">
+              <option value="MXN" selected>MXN</option>
+              <option value="USD">USD</option>
+              <option value="EUR">EUR</option>
+            </select>
+          </div>
+          <div>
+            <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Zona horaria</label>
+            <select name="timezone" class="select">{tz_select_opts}</select>
+          </div>
+          <div>
+            <label style="font-size:11.5px;color:var(--muted);display:block;margin-bottom:4px;">Sitio web (opcional)</label>
+            <input class="input" name="website" placeholder="https://empresa.com" maxlength="120">
+          </div>
+        </div>
+
+        <div style="border-top:1px solid var(--border);padding-top:12px;">
+          <div style="font-size:12.5px;font-weight:700;margin-bottom:8px;">Credenciales WhatsApp Cloud API del cliente (opcional — se pueden añadir después)</div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;">
+            <input class="input" name="wa_agent_name" placeholder="Nombre del asistente (ej. Asistente Ventas)" maxlength="80">
+            <input class="input" name="wa_phone_id" placeholder="Phone Number ID" maxlength="60">
+            <input class="input" name="wa_waba_id" placeholder="WABA ID (numérico)" maxlength="60" inputmode="numeric">
+            <input class="input" type="password" name="wa_access_token" autocomplete="new-password" placeholder="Access Token permanente (cifrado)">
+          </div>
+          <textarea class="textarea" name="wa_system_instructions" rows="2" maxlength="2000" style="margin-top:8px;" placeholder="Instrucciones comerciales del asistente (opcional)"></textarea>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-top:8px;">
+            <input class="input" type="password" name="meta_app_secret" autocomplete="new-password" placeholder="Meta App Secret propio (solo si usa su propia Meta App)">
+            <input class="input" name="webhook_verify_token" placeholder="Webhook Verify Token propio (opcional, autogenerado si vacío)" maxlength="120">
+          </div>
+        </div>
+
+        <div>
+          <button type="submit" class="btn btn-primary">Crear empresa y activar</button>
+        </div>
+      </form>
+    </details>
 
     <div class="card" style="padding:0;overflow:hidden;">
       <div class="table-wrap" style="border:none;">
@@ -850,5 +995,201 @@ async def superadmin_update_tenant_route(
     )
     return RedirectResponse(
         url=f"/superadmin?saved={quote(f'Empresa {target_tenant_id.strip()} actualizada correctamente')}",
+        status_code=303,
+    )
+
+
+@router.post("/superadmin/tenant/create")
+async def superadmin_create_tenant_route(
+    request: Request,
+    company_name: str = Form(...),
+    owner_name: str = Form(...),
+    owner_email: str = Form(...),
+    owner_password: str = Form(...),
+    plan_tier: str = Form("growth"),
+    subscription_status: str = Form("active"),
+    currency: str = Form("MXN"),
+    timezone: str = Form("America/Mexico_City"),
+    website: str = Form(""),
+    wa_agent_name: str = Form(""),
+    wa_phone_id: str = Form(""),
+    wa_waba_id: str = Form(""),
+    wa_access_token: str = Form(""),
+    wa_system_instructions: str = Form(""),
+    meta_app_secret: str = Form(""),
+    webhook_verify_token: str = Form(""),
+    tenant: dict = Depends(require_superadmin),
+):
+    verify_same_origin(request)
+    clean_company = company_name.strip()
+    clean_email = owner_email.strip().lower()
+    clean_waba = wa_waba_id.strip()
+    if len(clean_company) < 2 or not clean_email:
+        return RedirectResponse(
+            url="/superadmin?error=Nombre+de+empresa+y+correo+del+dueño+son+obligatorios",
+            status_code=303,
+        )
+    ok_pw, err_pw = validate_strong_password(owner_password)
+    if not ok_pw:
+        return RedirectResponse(url=f"/superadmin?error={quote(err_pw)}", status_code=303)
+    if clean_waba and not sanitize_waba_id(clean_waba):
+        return RedirectResponse(
+            url="/superadmin?error=El+WABA+ID+debe+ser+numérico+(5+a+32+dígitos)",
+            status_code=303,
+        )
+    if await get_user_by_email(clean_email):
+        return RedirectResponse(
+            url="/superadmin?error=Ese+correo+de+dueño+ya+está+registrado",
+            status_code=303,
+        )
+
+    safe_plan = plan_tier.strip().lower() if plan_tier.strip().lower() in {"none", "starter", "growth", "agency"} else "growth"
+    safe_sub = subscription_status.strip().lower() if subscription_status.strip().lower() in {"active", "inactive", "trialing"} else "active"
+    clean_curr = normalize_currency(currency)
+
+    new_tid, new_uid = await register_tenant_and_owner(
+        company_name=clean_company,
+        email=clean_email,
+        password=owner_password,
+        website=website,
+        auth_provider="local",
+        plan_tier=safe_plan,
+        full_name=owner_name.strip()[:80],
+        onboarding_completed=True,
+        subscription_status=safe_sub,
+    )
+    await update_tenant_billing_and_region(
+        tenant_id=new_tid,
+        default_currency=clean_curr,
+        billing_currency=clean_curr,
+        timezone=timezone.strip()[:60] or "America/Mexico_City",
+        overage_mode="pay_as_you_go",
+        allowed_widget_origins="",
+    )
+
+    wa_configured = False
+    if wa_phone_id.strip() or clean_waba or wa_access_token.strip():
+        try:
+            await upsert_tenant_whatsapp_agent(
+                tenant_id=new_tid,
+                agent_name=wa_agent_name or f"Asistente WhatsApp {clean_company[:40]}",
+                channel_account_id=wa_phone_id,
+                waba_id=clean_waba,
+                access_token=wa_access_token,
+                system_instructions=wa_system_instructions,
+            )
+            wa_configured = True
+        except asyncpg.UniqueViolationError:
+            return RedirectResponse(
+                url=f"/superadmin?error={quote(f'Empresa {new_tid} creada, pero ese Phone Number ID ya pertenece a otro cliente')}",
+                status_code=303,
+            )
+
+    wh_meta = {"has_meta_app_secret": False, "webhook_verify_token": ""}
+    if meta_app_secret.strip() or webhook_verify_token.strip():
+        wh_meta = await update_tenant_meta_webhook_creds(
+            tenant_id=new_tid,
+            meta_app_secret=meta_app_secret,
+            webhook_verify_token=webhook_verify_token,
+        )
+
+    await log_audit_event(
+        new_tid,
+        "superadmin.tenant_created",
+        "superadmin",
+        str(tenant["user_id"]),
+        tenant["user_email"],
+        "tenant",
+        new_tid,
+        get_client_ip(request),
+        after_data={
+            "company_name": clean_company[:80],
+            "owner_email": clean_email,
+            "owner_user_id": new_uid,
+            "plan_tier": safe_plan,
+            "subscription_status": safe_sub,
+            "wa_configured": wa_configured,
+            "wa_token_configured": bool(wa_access_token.strip()),
+            "has_meta_app_secret": bool(wh_meta.get("has_meta_app_secret")),
+        },
+    )
+    return RedirectResponse(
+        url=f"/superadmin?saved={quote(f'Empresa {clean_company} ({new_tid}) creada y activada correctamente')}",
+        status_code=303,
+    )
+
+
+@router.post("/superadmin/tenant/whatsapp")
+async def superadmin_update_tenant_whatsapp_route(
+    request: Request,
+    target_tenant_id: str = Form(...),
+    wa_agent_name: str = Form("Asistente WhatsApp"),
+    wa_phone_id: str = Form(""),
+    wa_waba_id: str = Form(""),
+    wa_access_token: str = Form(""),
+    wa_system_instructions: str = Form(""),
+    meta_app_secret: str = Form(""),
+    webhook_verify_token: str = Form(""),
+    rotate_verify_token: str = Form(""),
+    tenant: dict = Depends(require_superadmin),
+):
+    verify_same_origin(request)
+    tid = target_tenant_id.strip()
+    target = await get_tenant_by_id(tid)
+    if not target:
+        return RedirectResponse(url="/superadmin?error=Empresa+no+encontrada", status_code=303)
+
+    clean_waba = wa_waba_id.strip()
+    if clean_waba and not sanitize_waba_id(clean_waba):
+        return RedirectResponse(
+            url="/superadmin?error=El+WABA+ID+debe+ser+numérico+(5+a+32+dígitos)",
+            status_code=303,
+        )
+
+    agent_id = 0
+    action_taken = "unchanged"
+    if wa_phone_id.strip() or clean_waba or wa_access_token.strip() or wa_system_instructions.strip():
+        try:
+            agent_id, action_taken = await upsert_tenant_whatsapp_agent(
+                tenant_id=tid,
+                agent_name=wa_agent_name,
+                channel_account_id=wa_phone_id,
+                waba_id=clean_waba,
+                access_token=wa_access_token,
+                system_instructions=wa_system_instructions,
+            )
+        except asyncpg.UniqueViolationError:
+            return RedirectResponse(
+                url="/superadmin?error=Ese+Phone+Number+ID+ya+está+asignado+a+otro+cliente",
+                status_code=303,
+            )
+
+    wh_meta = await update_tenant_meta_webhook_creds(
+        tenant_id=tid,
+        meta_app_secret=meta_app_secret,
+        webhook_verify_token=webhook_verify_token,
+        rotate_verify_token=bool(rotate_verify_token),
+    )
+
+    await log_audit_event(
+        tid,
+        "superadmin.tenant_whatsapp_updated",
+        "superadmin",
+        str(tenant["user_id"]),
+        tenant["user_email"],
+        "agent",
+        str(agent_id or tid),
+        get_client_ip(request),
+        after_data={
+            "action": action_taken,
+            "wa_phone_id": wa_phone_id.strip()[:60],
+            "wa_waba_id": clean_waba[:60],
+            "token_updated": bool(wa_access_token.strip()),
+            "has_meta_app_secret": bool(wh_meta.get("has_meta_app_secret")),
+            "verify_token_rotated": bool(rotate_verify_token),
+        },
+    )
+    return RedirectResponse(
+        url=f"/superadmin?saved={quote(f'Credenciales WhatsApp y Webhook actualizadas para {tid}')}",
         status_code=303,
     )
