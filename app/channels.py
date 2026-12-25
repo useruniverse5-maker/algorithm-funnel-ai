@@ -281,7 +281,7 @@ def _classify_meta_error(status_code: int, body_text: str) -> dict[str, Any]:
 
     msg_low = message.lower()
     window_expired = (
-        error_code in {10, 131047}
+        error_code == 131047
         or error_subcode in {2018278, 2534022}
         or "outside of allowed window" in msg_low
         or "24 hour" in msg_low

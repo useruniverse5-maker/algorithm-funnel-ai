@@ -3312,7 +3312,11 @@ async def google_ads_and_web_form_webhook(
 
 # --- Omnichannel Inbox (Todos los roles; simulador solo Dueño/Admin) ---
 @app.get("/inbox", response_class=HTMLResponse)
-async def omnichannel_inbox(tenant: dict = Depends(require_permission("inbox.operate"))):
+async def omnichannel_inbox(
+    saved: str = "",
+    error: str = "",
+    tenant: dict = Depends(require_permission("inbox.operate")),
+):
     tenant_id = tenant["tenant_id"]
     can_sim = has_permission(tenant["user_role"], "inbox.simulate")
     agents = await list_tenant_agents(tenant_id)
@@ -3587,6 +3591,7 @@ async def omnichannel_inbox(tenant: dict = Depends(require_permission("inbox.ope
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">{sim_btn}<a href="/inbox" class="btn btn-ghost">{UI_ICONS["refresh"]}<span>Actualizar</span></a></div>
     </div>
+    {_notice_box(saved, "ok")}{_notice_box(error, "err")}
     <div class="kpi-grid">
       <div class="kpi-card"><div class="kpi-lbl">Conversaciones</div><div class="kpi-val" id="kpiConvs">{len(conversations)}</div></div>
       <div class="kpi-card"><div class="kpi-lbl">En control humano</div><div class="kpi-val" id="kpiEscalated" style="color:{'var(--danger)' if escalated_count else 'var(--brand)'};">{escalated_count}</div></div>
@@ -3647,7 +3652,7 @@ async def human_reply(
         tenant_id, channel, user_phone, "Usuario", sender_label, clean_reply, "human_reply"
     )
     await set_ai_paused(tenant_id, channel, user_phone, True)
-    await send_outbound_message(tenant_id, channel, user_phone, clean_reply)
+    delivery = await send_outbound_message(tenant_id, channel, user_phone, clean_reply)
     await inbox_hub.publish(
         tenant_id,
         "inbox.message",
@@ -3659,6 +3664,13 @@ async def human_reply(
             "ai_paused": True,
         },
     )
+    if isinstance(delivery, dict) and not delivery.get("ok"):
+        raw_detail = str(delivery.get("detail") or "Error desconocido de Meta Graph API").strip()[:220]
+        ch_lbl = {"whatsapp": "WhatsApp", "instagram": "Instagram", "messenger": "Messenger"}.get(
+            channel, channel
+        )
+        err_msg = f"No se pudo entregar en {ch_lbl} (Meta rechazó el envío): {raw_detail}"
+        return RedirectResponse(url=f"/inbox?error={quote(err_msg, safe='')}", status_code=303)
     return RedirectResponse(url="/inbox", status_code=303)
 
 

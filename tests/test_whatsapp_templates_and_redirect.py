@@ -421,3 +421,108 @@ def test_caddyfile_has_301_redirect_for_eliminacion_datos():
     assert "path /eliminacion-datos" in caddy_text
     assert "redir * /eliminacion-de-datos 301" in caddy_text
     assert "path /eliminacion-de-datos" in caddy_text
+
+
+def test_inbox_reply_surfaces_meta_rejection_alert_and_error_classification(monkeypatch):
+    # 1) Generic Meta code 10 (asset permission error) must NOT be mislabeled as 24h window expired
+    err_perm = channels._classify_meta_error(
+        400,
+        json.dumps(
+            {
+                "error": {
+                    "message": "(#10) Viewer cannot access the provided Paid Message Account 1549375670366820",
+                    "code": 10,
+                    "type": "OAuthException",
+                }
+            }
+        ),
+    )
+    assert err_perm["ok"] is False
+    assert err_perm["window_expired"] is False
+    assert "Paid Message Account" in err_perm["detail"]
+
+    # 2) Subcode 2018278 / code 131047 must still be classified as 24h window expired
+    err_24h = channels._classify_meta_error(
+        400,
+        json.dumps(
+            {
+                "error": {
+                    "message": "Re-engagement message",
+                    "code": 131047,
+                }
+            }
+        ),
+    )
+    assert err_24h["window_expired"] is True
+
+    # 3) /inbox/reply shows visible red error alert when Meta rejects outbound message
+    suffix = secrets.token_hex(4)
+    created_tids: list[str] = []
+
+    with TestClient(app_main.app, base_url="https://testserver") as client:
+        try:
+            owner_email = f"owner_inbox_err_{suffix}@empresa.test"
+            tid, uid_owner = client.portal.call(
+                db.register_tenant_and_owner,
+                f"Empresa Inbox Err {suffix}",
+                owner_email,
+                "Password2026!",
+                "",
+                "local",
+                "growth",
+                "Dueño Inbox",
+                "",
+                True,
+                "active",
+            )
+            created_tids.append(tid)
+            client.cookies.set(COOKIE_NAME, create_session_token(uid_owner, tid, owner_email, 1))
+
+            async def _fake_send_fail(tenant_id, channel, recipient_id, text):
+                return {
+                    "ok": False,
+                    "status_code": 403,
+                    "error_code": 131005,
+                    "window_expired": False,
+                    "detail": "(#131005) Access denied",
+                }
+
+            monkeypatch.setattr(app_main, "send_outbound_message", _fake_send_fail)
+            r_fail = client.post(
+                "/inbox/reply",
+                headers=ORIGIN_HDR,
+                data={
+                    "channel": "whatsapp",
+                    "user_phone": "5214442603601",
+                    "reply_text": "Hola, confirmando seguimiento.",
+                },
+                follow_redirects=False,
+            )
+            assert r_fail.status_code == 303
+            loc_fail = r_fail.headers.get("location") or ""
+            assert loc_fail.startswith("/inbox?error=")
+            assert "131005" in loc_fail
+
+            r_inbox_err = client.get(loc_fail, follow_redirects=False)
+            assert r_inbox_err.status_code == 200
+            assert "No se pudo entregar en WhatsApp" in r_inbox_err.text
+            assert "(#131005) Access denied" in r_inbox_err.text
+
+            async def _fake_send_ok(tenant_id, channel, recipient_id, text):
+                return {"ok": True, "status_code": 200, "window_expired": False, "detail": "sent"}
+
+            monkeypatch.setattr(app_main, "send_outbound_message", _fake_send_ok)
+            r_ok = client.post(
+                "/inbox/reply",
+                headers=ORIGIN_HDR,
+                data={
+                    "channel": "whatsapp",
+                    "user_phone": "5214442603601",
+                    "reply_text": "Segundo intento exitoso.",
+                },
+                follow_redirects=False,
+            )
+            assert r_ok.status_code == 303
+            assert r_ok.headers.get("location") == "/inbox"
+        finally:
+            client.portal.call(_cleanup, created_tids)
